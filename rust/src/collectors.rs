@@ -320,6 +320,43 @@ fn pct_from_cap(used: u64, cap_millions: f64) -> Option<f32> {
     Some(((1.0 - (used as f64 / cap)).clamp(0.0, 1.0) * 100.0) as f32)
 }
 
+fn compute_fixed_window(
+    events: &[(i64, u64)],
+    window_secs: i64,
+    now_ts: i64,
+    snap_hour: bool,
+) -> (u64, Option<i64>) {
+    if events.is_empty() {
+        return (0, None);
+    }
+    let min_ts = now_ts - (30 * 86400).max(window_secs * 3);
+    let mut recent: Vec<(i64, u64)> = events
+        .iter()
+        .copied()
+        .filter(|(ts, _)| *ts >= min_ts)
+        .collect();
+    if recent.is_empty() {
+        return (0, None);
+    }
+    recent.sort_by_key(|(ts, _)| *ts);
+
+    let mut block_end: Option<i64> = None;
+    let mut block_tokens = 0u64;
+    for (ts, tot) in recent {
+        if block_end.map_or(true, |be| ts >= be) {
+            let bs = if snap_hour { (ts / 3600) * 3600 } else { ts };
+            block_end = Some(bs + window_secs);
+            block_tokens = tot;
+        } else {
+            block_tokens += tot;
+        }
+    }
+    match block_end {
+        Some(be) if now_ts < be => (block_tokens, Some(be)),
+        _ => (0, None),
+    }
+}
+
 struct CachedWindow {
     pct: Option<f64>,
     resets_at: Option<i64>,
@@ -360,25 +397,20 @@ fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
 fn collect_claude(
     home: &Path,
     cutoff: Option<i64>,
-    cutoff_5h: i64,
-    cutoff_7d: i64,
+    _cutoff_5h: i64,
+    _cutoff_7d: i64,
     cutoff_hist: i64,
     caps: &CustomCaps,
 ) -> AgentSummary {
     let mut total_tokens = 0u64;
-    let mut w5 = 0u64;
-    let mut w7 = 0u64;
-    let mut oldest_5h: Option<i64> = None;
-    let mut oldest_7d: Option<i64> = None;
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
+    let mut all_events: Vec<(i64, u64)> = Vec::new();
 
     let now_ts = Utc::now().timestamp();
     let cached_util = read_claude_cached_utilization(home);
     let fetched_ts = cached_util.as_ref().map(|c| c.fetched_ts).unwrap_or(0);
-    let mut delta_5h_after_cache = 0u64;
-    let mut delta_7d_after_cache = 0u64;
 
     let root = home.join(".claude").join("projects");
     if root.exists() {
@@ -437,20 +469,7 @@ fn collect_claude(
                 }
             }
             for (ts, tot, model) in by_msg.into_values() {
-                if ts >= cutoff_5h {
-                    w5 += tot;
-                    if fetched_ts > 0 && ts > fetched_ts {
-                        delta_5h_after_cache += tot;
-                    }
-                    oldest_5h = Some(oldest_5h.map_or(ts, |o| o.min(ts)));
-                }
-                if ts >= cutoff_7d {
-                    w7 += tot;
-                    if fetched_ts > 0 && ts > fetched_ts {
-                        delta_7d_after_cache += tot;
-                    }
-                    oldest_7d = Some(oldest_7d.map_or(ts, |o| o.min(ts)));
-                }
+                all_events.push((ts, tot));
                 if ts >= cutoff_hist {
                     *daily.entry(day_key(ts)).or_insert(0) += tot;
                 }
@@ -464,28 +483,41 @@ fn collect_claude(
         }
     }
 
+    let (mut w5, mut resets_5h_at) = compute_fixed_window(&all_events, 5 * 3600, now_ts, true);
+    let (mut w7, mut resets_7d_at) = compute_fixed_window(&all_events, 7 * 86400, now_ts, true);
     let mut avail_5h_pct = pct_from_cap(w5, caps.claude_5h_m);
     let mut avail_7d_pct = pct_from_cap(w7, caps.claude_7d_m);
     let mut limit_5h_is_live = false;
     let mut limit_7d_is_live = false;
-    let mut resets_5h_at = oldest_5h.map(|t| t + 5 * 3600);
-    let mut resets_7d_at = oldest_7d.map(|t| t + 7 * 86400);
 
     if let Some(cu) = cached_util {
         if let Some(w) = cu.five_hour {
             if let Some(r5) = w.resets_at {
                 if r5 > now_ts {
                     resets_5h_at = Some(r5);
+                    let win5_start = r5 - 5 * 3600;
+                    w5 = all_events
+                        .iter()
+                        .filter(|(ts, _)| *ts >= win5_start)
+                        .map(|(_, t)| *t)
+                        .sum();
+                    let delta_5h: u64 = all_events
+                        .iter()
+                        .filter(|(ts, _)| *ts >= win5_start && fetched_ts > 0 && *ts > fetched_ts)
+                        .map(|(_, t)| *t)
+                        .sum();
                     if let Some(pct5) = w.pct {
-                        if delta_5h_after_cache == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
+                        if delta_5h == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
                             avail_5h_pct = Some((100.0 - pct5.clamp(0.0, 100.0)) as f32);
                             limit_5h_is_live = true;
                         } else if caps.claude_5h_m > 0.0 {
-                            let used = (pct5 + (delta_5h_after_cache as f64 / (caps.claude_5h_m * 1_000_000.0)) * 100.0)
+                            let used = (pct5 + (delta_5h as f64 / (caps.claude_5h_m * 1_000_000.0)) * 100.0)
                                 .clamp(0.0, 100.0);
                             avail_5h_pct = Some((100.0 - used) as f32);
                             limit_5h_is_live = false;
                         }
+                    } else {
+                        avail_5h_pct = pct_from_cap(w5, caps.claude_5h_m);
                     }
                 }
             }
@@ -494,16 +526,29 @@ fn collect_claude(
             if let Some(r7) = w.resets_at {
                 if r7 > now_ts {
                     resets_7d_at = Some(r7);
+                    let win7_start = r7 - 7 * 86400;
+                    w7 = all_events
+                        .iter()
+                        .filter(|(ts, _)| *ts >= win7_start)
+                        .map(|(_, t)| *t)
+                        .sum();
+                    let delta_7d: u64 = all_events
+                        .iter()
+                        .filter(|(ts, _)| *ts >= win7_start && fetched_ts > 0 && *ts > fetched_ts)
+                        .map(|(_, t)| *t)
+                        .sum();
                     if let Some(pct7) = w.pct {
-                        if delta_7d_after_cache == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
+                        if delta_7d == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
                             avail_7d_pct = Some((100.0 - pct7.clamp(0.0, 100.0)) as f32);
                             limit_7d_is_live = true;
                         } else if caps.claude_7d_m > 0.0 {
-                            let used = (pct7 + (delta_7d_after_cache as f64 / (caps.claude_7d_m * 1_000_000.0)) * 100.0)
+                            let used = (pct7 + (delta_7d as f64 / (caps.claude_7d_m * 1_000_000.0)) * 100.0)
                                 .clamp(0.0, 100.0);
                             avail_7d_pct = Some((100.0 - used) as f32);
                             limit_7d_is_live = false;
                         }
+                    } else {
+                        avail_7d_pct = pct_from_cap(w7, caps.claude_7d_m);
                     }
                 }
             }
@@ -736,19 +781,17 @@ fn collect_openai(
 fn collect_google(
     home: &Path,
     cutoff: Option<i64>,
-    cutoff_5h: i64,
-    cutoff_7d: i64,
+    _cutoff_5h: i64,
+    _cutoff_7d: i64,
     cutoff_hist: i64,
     caps: &CustomCaps,
 ) -> AgentSummary {
     let mut total_tokens = 0u64;
-    let mut w5 = 0u64;
-    let mut w7 = 0u64;
-    let mut oldest_5h: Option<i64> = None;
-    let mut oldest_7d: Option<i64> = None;
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
+    let mut all_events: Vec<(i64, u64)> = Vec::new();
+    let now_ts = Utc::now().timestamp();
 
     let gemini_root = home.join(".gemini");
     for sub in ["antigravity-cli", "antigravity"] {
@@ -797,14 +840,7 @@ fn collect_google(
                 }
             }
             for (ts, tot, model) in by_step.into_values() {
-                if ts >= cutoff_5h {
-                    w5 += tot;
-                    oldest_5h = Some(oldest_5h.map_or(ts, |o| o.min(ts)));
-                }
-                if ts >= cutoff_7d {
-                    w7 += tot;
-                    oldest_7d = Some(oldest_7d.map_or(ts, |o| o.min(ts)));
-                }
+                all_events.push((ts, tot));
                 if ts >= cutoff_hist {
                     *daily.entry(day_key(ts)).or_insert(0) += tot;
                 }
@@ -817,6 +853,9 @@ fn collect_google(
             }
         }
     }
+
+    let (w5, resets_5h_at) = compute_fixed_window(&all_events, 5 * 3600, now_ts, false);
+    let (w7, resets_7d_at) = compute_fixed_window(&all_events, 7 * 86400, now_ts, false);
 
     AgentSummary {
         agent: "gemini".into(),
@@ -831,8 +870,8 @@ fn collect_google(
         avail_7d_pct: pct_from_cap(w7, caps.google_7d_m),
         limit_5h_is_live: false,
         limit_7d_is_live: false,
-        resets_5h_at: oldest_5h.map(|t| t + 5 * 3600),
-        resets_7d_at: oldest_7d.map(|t| t + 7 * 86400),
+        resets_5h_at,
+        resets_7d_at,
         last_activity: last_act,
         model_usage: finalize_models("gemini", &models),
         daily_tokens: daily,
