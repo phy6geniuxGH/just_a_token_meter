@@ -1,5 +1,7 @@
 # Token Meter
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A lightweight, local-only, always-on-top desktop widget that tracks real-time CLI token usage across your installed AI coding agents — available as a **one-click standalone app** (Rust) or **zero-dependency Python widget** for **Windows, macOS, and Linux**.
 
 <p align="center">
@@ -135,3 +137,9 @@ token_meter/
 - **No network calls — ever:** Token Meter does **not** extract personal information, does **not** connect to the internet, and does **not** send any data, telemetry, analytics, or logs anywhere.
 - **No secrets touched:** API keys, OAuth tokens, prompt contents, and personal messages are never read, stored, or transmitted. Only non-secret token counters, timestamps, model names, and optional subscription tier labels (`Pro` / `Plus`) are read locally in read-only mode.
 - **Clean & transparent:** The entire Python and Rust source code is open and readable so you can verify everything yourself. Local preferences (window position, width, hidden providers, theme, custom token budgets) are stored only on your own machine in `config.json` (excluded from Git).
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
