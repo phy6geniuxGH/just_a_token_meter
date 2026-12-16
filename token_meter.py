@@ -99,6 +99,7 @@ def load_config() -> dict[str, Any]:
             "gemini": dict(DEFAULT_CUSTOM_LIMITS["gemini"]),
         },
         "limits_initialized": True,
+        "limits_version": 2,
         "hidden_providers": [],
         "theme": default_theme_config(),
     }
@@ -118,6 +119,18 @@ def load_config() -> dict[str, Any]:
                         if all_zero:
                             data.pop("custom_limits", None)
                     data["limits_initialized"] = True
+                if int(data.get("limits_version") or 1) < 2:
+                    cl = data.get("custom_limits")
+                    if isinstance(cl, dict):
+                        for k in ("claude", "gemini"):
+                            cur = cl.get(k)
+                            if (
+                                isinstance(cur, dict)
+                                and int(cur.get("5h_tokens") or 0) == 50_000_000
+                                and int(cur.get("7d_tokens") or 0) == 500_000_000
+                            ):
+                                cl[k] = dict(DEFAULT_CUSTOM_LIMITS[k])
+                    data["limits_version"] = 2
                 if isinstance(data.get("theme"), dict):
                     merged_theme = default_theme_config()
                     merged_theme.update(data["theme"])
@@ -2159,44 +2172,71 @@ class TokenMeterApp:
             body,
             text="5h & Weekly Caps (Millions · 0 = hide %)",
             bg=self.palette.bg_root,
-            fg=self.palette.text_secondary,
-            font=("Segoe UI", 8),
+            fg=self.palette.text_primary,
+            font=("Segoe UI Semibold", 8),
             padx=12,
-            pady=8,
-        ).grid(row=0, column=0, columnspan=3, sticky="w")
+            pady=(8, 2),
+        ).grid(row=0, column=0, columnspan=5, sticky="w")
+
+        tk.Label(
+            body,
+            text="OpenAI syncs live from local logs. For Claude / Google AI,\nenter official % left to auto-calibrate your plan cap.",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_muted,
+            font=("Segoe UI", 7),
+            justify="left",
+            padx=12,
+            pady=(0, 6),
+        ).grid(row=1, column=0, columnspan=5, sticky="w")
 
         tk.Label(
             body, text="Provider", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
-        ).grid(row=1, column=0, padx=12, pady=2, sticky="w")
+        ).grid(row=2, column=0, padx=(12, 6), pady=2, sticky="w")
         tk.Label(
             body, text="5h (M)", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
-        ).grid(row=1, column=1, padx=6, pady=2)
+        ).grid(row=2, column=1, padx=4, pady=2)
         tk.Label(
-            body, text="Weekly (M)", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
-        ).grid(row=1, column=2, padx=12, pady=2)
+            body, text="Wk (M)", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=2, column=2, padx=4, pady=2)
+        tk.Label(
+            body, text="5h %left", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=2, column=3, padx=4, pady=2)
+        tk.Label(
+            body, text="Wk %left", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=2, column=4, padx=(4, 12), pady=2)
 
         limits = self.cfg.get("custom_limits") or {}
-        entries: dict[str, tuple[tk.Entry, tk.Entry]] = {}
-        for row_idx, (key, label) in enumerate((("claude", "Claude"), ("gemini", "Google AI")), start=2):
+        summaries_by_agent = {s.agent: s for s in self.last_summaries}
+        entries: dict[str, tuple[tk.Entry, tk.Entry, tk.Entry, tk.Entry]] = {}
+        for row_idx, (key, label) in enumerate((("claude", "Claude"), ("gemini", "Google AI")), start=3):
             cur = limits.get(key) or DEFAULT_CUSTOM_LIMITS[key]
             tk.Label(
                 body, text=label, bg=self.palette.bg_root, fg=self.palette.text_primary, font=("Segoe UI", 9)
-            ).grid(row=row_idx, column=0, padx=12, pady=4, sticky="w")
+            ).grid(row=row_idx, column=0, padx=(12, 6), pady=4, sticky="w")
             e5 = tk.Entry(
-                body, width=8, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
+                body, width=7, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
             )
             e5.insert(0, str(round(int(cur.get("5h_tokens") or 0) / 1_000_000, 1)))
-            e5.grid(row=row_idx, column=1, padx=6, pady=4)
+            e5.grid(row=row_idx, column=1, padx=4, pady=4)
             e7 = tk.Entry(
-                body, width=8, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
+                body, width=7, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
             )
             e7.insert(0, str(round(int(cur.get("7d_tokens") or 0) / 1_000_000, 1)))
-            e7.grid(row=row_idx, column=2, padx=12, pady=4)
-            entries[key] = (e5, e7)
+            e7.grid(row=row_idx, column=2, padx=4, pady=4)
+            p5 = tk.Entry(
+                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent, insertbackground=self.palette.text_primary, relief="flat"
+            )
+            p5.grid(row=row_idx, column=3, padx=4, pady=4)
+            p7 = tk.Entry(
+                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent, insertbackground=self.palette.text_primary, relief="flat"
+            )
+            p7.grid(row=row_idx, column=4, padx=(4, 12), pady=4)
+            entries[key] = (e5, e7, p5, p7)
 
         def _save() -> None:
             new_limits: dict[str, dict[str, int]] = {}
-            for key, (e5, e7) in entries.items():
+            for key, (e5, e7, p5, p7) in entries.items():
+                summ = summaries_by_agent.get(key)
                 try:
                     v5 = max(0, int(float(e5.get().strip() or "0") * 1_000_000))
                 except ValueError:
@@ -2205,23 +2245,64 @@ class TokenMeterApp:
                     v7 = max(0, int(float(e7.get().strip() or "0") * 1_000_000))
                 except ValueError:
                     v7 = DEFAULT_CUSTOM_LIMITS[key]["7d_tokens"]
+
+                # If user entered an official "% left", auto-calibrate cap from current window tokens
+                p5_txt = p5.get().strip().rstrip("%")
+                if p5_txt and summ and summ.window_5h_tokens > 0:
+                    try:
+                        avail5 = max(0.5, min(99.5, float(p5_txt)))
+                        used_frac = (100.0 - avail5) / 100.0
+                        v5 = max(1_000_000, int(summ.window_5h_tokens / used_frac))
+                    except ValueError:
+                        pass
+                p7_txt = p7.get().strip().rstrip("%")
+                if p7_txt and summ and summ.window_7d_tokens > 0:
+                    try:
+                        avail7 = max(0.5, min(99.5, float(p7_txt)))
+                        used_frac = (100.0 - avail7) / 100.0
+                        v7 = max(1_000_000, int(summ.window_7d_tokens / used_frac))
+                    except ValueError:
+                        pass
+
                 new_limits[key] = {"5h_tokens": v5, "7d_tokens": v7}
             self.cfg["custom_limits"] = new_limits
+            self.cfg["limits_version"] = 2
             self.collector.custom_limits = new_limits
             save_config(self.cfg)
             self._close_dropdowns()
             self.trigger_refresh()
 
+        def _reset_defaults() -> None:
+            for key, (e5, e7, p5, p7) in entries.items():
+                d = DEFAULT_CUSTOM_LIMITS[key]
+                e5.delete(0, "end")
+                e5.insert(0, str(round(d["5h_tokens"] / 1_000_000, 1)))
+                e7.delete(0, "end")
+                e7.insert(0, str(round(d["7d_tokens"] / 1_000_000, 1)))
+                p5.delete(0, "end")
+                p7.delete(0, "end")
+
         btn_row = tk.Frame(body, bg=self.palette.bg_root)
-        btn_row.grid(row=4, column=0, columnspan=3, pady=(8, 10))
+        btn_row.grid(row=5, column=0, columnspan=5, pady=(8, 10))
         tk.Button(
             btn_row,
-            text="Save",
+            text="Save / Calibrate",
             command=_save,
             bg=self.palette.bg_pill_active,
             fg=self.palette.text_primary,
             relief="flat",
-            padx=14,
+            padx=12,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="left", padx=4)
+        tk.Button(
+            btn_row,
+            text="Defaults",
+            command=_reset_defaults,
+            bg=self.palette.bg_pill,
+            fg=self.palette.text_secondary,
+            relief="flat",
+            padx=10,
             pady=3,
             cursor="hand2",
         ).pack(side="left", padx=4)
@@ -2232,7 +2313,7 @@ class TokenMeterApp:
             bg=self.palette.bg_pill,
             fg=self.palette.text_secondary,
             relief="flat",
-            padx=12,
+            padx=10,
             pady=3,
             cursor="hand2",
         ).pack(side="left", padx=4)

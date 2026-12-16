@@ -66,10 +66,10 @@ pub struct CustomCaps {
 impl Default for CustomCaps {
     fn default() -> Self {
         Self {
-            claude_5h_m: 50.0,
-            claude_7d_m: 500.0,
-            google_5h_m: 50.0,
-            google_7d_m: 500.0,
+            claude_5h_m: 110.0,
+            claude_7d_m: 700.0,
+            google_5h_m: 75.0,
+            google_7d_m: 350.0,
         }
     }
 }
@@ -320,6 +320,43 @@ fn pct_from_cap(used: u64, cap_millions: f64) -> Option<f32> {
     Some(((1.0 - (used as f64 / cap)).clamp(0.0, 1.0) * 100.0) as f32)
 }
 
+struct CachedWindow {
+    pct: Option<f64>,
+    resets_at: Option<i64>,
+}
+
+struct ClaudeCachedUtil {
+    fetched_ts: i64,
+    five_hour: Option<CachedWindow>,
+    seven_day: Option<CachedWindow>,
+}
+
+fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
+    let p = home.join(".claude.json");
+    let text = fs::read_to_string(p).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let cuu = v.get("cachedUsageUtilization")?;
+    let util = cuu.get("utilization")?;
+    let fetched_ts = parse_ts(cuu.get("fetchedAtMs")).unwrap_or(0);
+    let parse_win = |k: &str| -> Option<CachedWindow> {
+        let w = util.get(k)?;
+        if !w.is_object() {
+            return None;
+        }
+        let pct = w
+            .get("utilization_precise")
+            .and_then(Value::as_f64)
+            .or_else(|| w.get("utilization").and_then(Value::as_f64));
+        let resets_at = parse_ts(w.get("resets_at"));
+        Some(CachedWindow { pct, resets_at })
+    };
+    Some(ClaudeCachedUtil {
+        fetched_ts,
+        five_hour: parse_win("five_hour"),
+        seven_day: parse_win("seven_day"),
+    })
+}
+
 fn collect_claude(
     home: &Path,
     cutoff: Option<i64>,
@@ -336,6 +373,12 @@ fn collect_claude(
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
+
+    let now_ts = Utc::now().timestamp();
+    let cached_util = read_claude_cached_utilization(home);
+    let fetched_ts = cached_util.as_ref().map(|c| c.fetched_ts).unwrap_or(0);
+    let mut delta_5h_after_cache = 0u64;
+    let mut delta_7d_after_cache = 0u64;
 
     let root = home.join(".claude").join("projects");
     if root.exists() {
@@ -396,10 +439,16 @@ fn collect_claude(
             for (ts, tot, model) in by_msg.into_values() {
                 if ts >= cutoff_5h {
                     w5 += tot;
+                    if fetched_ts > 0 && ts > fetched_ts {
+                        delta_5h_after_cache += tot;
+                    }
                     oldest_5h = Some(oldest_5h.map_or(ts, |o| o.min(ts)));
                 }
                 if ts >= cutoff_7d {
                     w7 += tot;
+                    if fetched_ts > 0 && ts > fetched_ts {
+                        delta_7d_after_cache += tot;
+                    }
                     oldest_7d = Some(oldest_7d.map_or(ts, |o| o.min(ts)));
                 }
                 if ts >= cutoff_hist {
@@ -415,6 +464,52 @@ fn collect_claude(
         }
     }
 
+    let mut avail_5h_pct = pct_from_cap(w5, caps.claude_5h_m);
+    let mut avail_7d_pct = pct_from_cap(w7, caps.claude_7d_m);
+    let mut limit_5h_is_live = false;
+    let mut limit_7d_is_live = false;
+    let mut resets_5h_at = oldest_5h.map(|t| t + 5 * 3600);
+    let mut resets_7d_at = oldest_7d.map(|t| t + 7 * 86400);
+
+    if let Some(cu) = cached_util {
+        if let Some(w) = cu.five_hour {
+            if let Some(r5) = w.resets_at {
+                if r5 > now_ts {
+                    resets_5h_at = Some(r5);
+                    if let Some(pct5) = w.pct {
+                        if delta_5h_after_cache == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
+                            avail_5h_pct = Some((100.0 - pct5.clamp(0.0, 100.0)) as f32);
+                            limit_5h_is_live = true;
+                        } else if caps.claude_5h_m > 0.0 {
+                            let used = (pct5 + (delta_5h_after_cache as f64 / (caps.claude_5h_m * 1_000_000.0)) * 100.0)
+                                .clamp(0.0, 100.0);
+                            avail_5h_pct = Some((100.0 - used) as f32);
+                            limit_5h_is_live = false;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(w) = cu.seven_day {
+            if let Some(r7) = w.resets_at {
+                if r7 > now_ts {
+                    resets_7d_at = Some(r7);
+                    if let Some(pct7) = w.pct {
+                        if delta_7d_after_cache == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
+                            avail_7d_pct = Some((100.0 - pct7.clamp(0.0, 100.0)) as f32);
+                            limit_7d_is_live = true;
+                        } else if caps.claude_7d_m > 0.0 {
+                            let used = (pct7 + (delta_7d_after_cache as f64 / (caps.claude_7d_m * 1_000_000.0)) * 100.0)
+                                .clamp(0.0, 100.0);
+                            avail_7d_pct = Some((100.0 - used) as f32);
+                            limit_7d_is_live = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     AgentSummary {
         agent: "claude".into(),
         display_name: "Claude".into(),
@@ -424,12 +519,12 @@ fn collect_claude(
         total_tokens,
         window_5h_tokens: w5,
         window_7d_tokens: w7,
-        avail_5h_pct: pct_from_cap(w5, caps.claude_5h_m),
-        avail_7d_pct: pct_from_cap(w7, caps.claude_7d_m),
-        limit_5h_is_live: false,
-        limit_7d_is_live: false,
-        resets_5h_at: oldest_5h.map(|t| t + 5 * 3600),
-        resets_7d_at: oldest_7d.map(|t| t + 7 * 86400),
+        avail_5h_pct,
+        avail_7d_pct,
+        limit_5h_is_live,
+        limit_7d_is_live,
+        resets_5h_at,
+        resets_7d_at,
         last_activity: last_act,
         model_usage: finalize_models("claude", &models),
         daily_tokens: daily,
