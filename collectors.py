@@ -314,6 +314,43 @@ def _day_key(ts: float) -> str:
     return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
 
 
+def _compute_fixed_window(
+    events: list[TokenEvent],
+    window_secs: int,
+    now_ts: float,
+    snap_hour: bool = False,
+) -> tuple[int, float | None, float | None]:
+    """Computes the active fixed-anchor quota block (tokens, block_start, block_end).
+
+    Claude and Google AI use fixed-anchor 5h / 7d blocks (starting on the first request
+    after the previous block expires) rather than continuous rolling windows. Once a
+    block's end timestamp passes, usage resets to 0 until a new request starts the next block.
+    """
+    if not events:
+        return 0, None, None
+    # Walk recent 30 days of events chronologically to reconstruct block boundaries
+    min_ts = now_ts - max(30 * 86400, window_secs * 3)
+    recent = [e for e in events if e.timestamp >= min_ts]
+    if not recent:
+        return 0, None, None
+    recent.sort(key=lambda e: e.timestamp)
+
+    block_start: float | None = None
+    block_end: float | None = None
+    block_tokens = 0
+    for ev in recent:
+        if block_end is None or ev.timestamp >= block_end:
+            block_start = float((int(ev.timestamp) // 3600) * 3600) if snap_hour else ev.timestamp
+            block_end = block_start + window_secs
+            block_tokens = ev.total_tokens
+        else:
+            block_tokens += ev.total_tokens
+
+    if block_end is None or now_ts >= block_end:
+        return 0, None, None
+    return block_tokens, block_start, block_end
+
+
 def _init_model_usage(agent: str) -> dict[str, int]:
     return {name: 0 for name in CANONICAL_MODELS.get(agent, ())}
 
@@ -508,31 +545,17 @@ class UsageCollector:
         valid_keys: set[str] = set()
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
-        oldest_5h: float | None = None
-        oldest_7d: float | None = None
         now_ts = time.time()
         cached_util = self._read_claude_cached_utilization()
         fetched_ts = float(cached_util.get("fetched_ts") or 0.0) if cached_util else 0.0
-        delta_5h_after_cache = 0
-        delta_7d_after_cache = 0
+        all_events: list[TokenEvent] = []
 
         for path in root.rglob("*.jsonl"):
             valid_keys.add(str(path))
             events = self._parse_claude_file(path)
+            all_events.extend(events)
             file_matched = False
             for ev in events:
-                if ev.timestamp >= cutoff_5h:
-                    summary.window_5h_tokens += ev.total_tokens
-                    if fetched_ts > 0.0 and ev.timestamp > fetched_ts:
-                        delta_5h_after_cache += ev.total_tokens
-                    if oldest_5h is None or ev.timestamp < oldest_5h:
-                        oldest_5h = ev.timestamp
-                if ev.timestamp >= cutoff_7d:
-                    summary.window_7d_tokens += ev.total_tokens
-                    if fetched_ts > 0.0 and ev.timestamp > fetched_ts:
-                        delta_7d_after_cache += ev.total_tokens
-                    if oldest_7d is None or ev.timestamp < oldest_7d:
-                        oldest_7d = ev.timestamp
                 if ev.timestamp >= cutoff_hist:
                     dk = _day_key(ev.timestamp)
                     summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
@@ -554,10 +577,14 @@ class UsageCollector:
 
         self._claude_cache.prune(valid_keys)
         summary.sessions_count = active_sessions
-        if oldest_5h is not None:
-            summary.limit_5h_resets_at = oldest_5h + 5 * 3600
-        if oldest_7d is not None:
-            summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+
+        # Fixed-anchor 5h (hour-snapped) and 7d quota blocks
+        w5_tok, b5_start, b5_end = _compute_fixed_window(all_events, 5 * 3600, now_ts, snap_hour=True)
+        w7_tok, b7_start, b7_end = _compute_fixed_window(all_events, 7 * 86400, now_ts, snap_hour=True)
+        summary.window_5h_tokens = w5_tok
+        summary.window_7d_tokens = w7_tok
+        summary.limit_5h_resets_at = b5_end
+        summary.limit_7d_resets_at = b7_end
 
         # Merge cached server utilization & exact reset timestamps from ~/.claude.json
         cap_5h, cap_7d = self._get_caps("claude")
@@ -567,15 +594,24 @@ class UsageCollector:
                 r5 = w5.get("resets_at")
                 if r5 and r5 > now_ts:
                     summary.limit_5h_resets_at = r5
+                    win5_start = r5 - 5 * 3600
+                    summary.window_5h_tokens = sum(
+                        e.total_tokens for e in all_events if e.timestamp >= win5_start
+                    )
+                    delta_5h = sum(
+                        e.total_tokens
+                        for e in all_events
+                        if e.timestamp >= win5_start and fetched_ts > 0.0 and e.timestamp > fetched_ts
+                    )
                     pct5 = w5.get("pct")
                     if pct5 is not None:
-                        if delta_5h_after_cache == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
+                        if delta_5h == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
                             used5 = max(0.0, min(100.0, float(pct5)))
                             summary.limit_5h_pct = used5
                             summary.avail_5h_pct = max(0.0, 100.0 - used5)
                             summary.limit_5h_is_live = True
                         elif cap_5h > 0:
-                            used5 = max(0.0, min(100.0, float(pct5) + (delta_5h_after_cache / cap_5h) * 100.0))
+                            used5 = max(0.0, min(100.0, float(pct5) + (delta_5h / cap_5h) * 100.0))
                             summary.limit_5h_pct = used5
                             summary.avail_5h_pct = max(0.0, 100.0 - used5)
                             summary.limit_5h_is_live = False
@@ -584,15 +620,24 @@ class UsageCollector:
                 r7 = w7.get("resets_at")
                 if r7 and r7 > now_ts:
                     summary.limit_7d_resets_at = r7
+                    win7_start = r7 - 7 * 86400
+                    summary.window_7d_tokens = sum(
+                        e.total_tokens for e in all_events if e.timestamp >= win7_start
+                    )
+                    delta_7d = sum(
+                        e.total_tokens
+                        for e in all_events
+                        if e.timestamp >= win7_start and fetched_ts > 0.0 and e.timestamp > fetched_ts
+                    )
                     pct7 = w7.get("pct")
                     if pct7 is not None:
-                        if delta_7d_after_cache == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
+                        if delta_7d == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
                             used7 = max(0.0, min(100.0, float(pct7)))
                             summary.limit_7d_pct = used7
                             summary.avail_7d_pct = max(0.0, 100.0 - used7)
                             summary.limit_7d_is_live = True
                         elif cap_7d > 0:
-                            used7 = max(0.0, min(100.0, float(pct7) + (delta_7d_after_cache / cap_7d) * 100.0))
+                            used7 = max(0.0, min(100.0, float(pct7) + (delta_7d / cap_7d) * 100.0))
                             summary.limit_7d_pct = used7
                             summary.avail_7d_pct = max(0.0, 100.0 - used7)
                             summary.limit_7d_is_live = False
@@ -972,21 +1017,13 @@ class UsageCollector:
         valid_keys: set[str] = set()
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
-        oldest_5h: float | None = None
-        oldest_7d: float | None = None
+        now_ts = time.time()
+        all_events: list[TokenEvent] = []
 
         def _ingest_events(events: list[TokenEvent]) -> bool:
-            nonlocal oldest_5h, oldest_7d
+            all_events.extend(events)
             matched = False
             for ev in events:
-                if ev.timestamp >= cutoff_5h:
-                    summary.window_5h_tokens += ev.total_tokens
-                    if oldest_5h is None or ev.timestamp < oldest_5h:
-                        oldest_5h = ev.timestamp
-                if ev.timestamp >= cutoff_7d:
-                    summary.window_7d_tokens += ev.total_tokens
-                    if oldest_7d is None or ev.timestamp < oldest_7d:
-                        oldest_7d = ev.timestamp
                 if ev.timestamp >= cutoff_hist:
                     dk = _day_key(ev.timestamp)
                     summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
@@ -1029,10 +1066,12 @@ class UsageCollector:
 
         self._gemini_cache.prune(valid_keys)
         summary.sessions_count = active_sessions
-        if oldest_5h is not None:
-            summary.limit_5h_resets_at = oldest_5h + 5 * 3600
-        if oldest_7d is not None:
-            summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+        w5_tok, _b5_start, b5_end = _compute_fixed_window(all_events, 5 * 3600, now_ts, snap_hour=False)
+        w7_tok, _b7_start, b7_end = _compute_fixed_window(all_events, 7 * 86400, now_ts, snap_hour=False)
+        summary.window_5h_tokens = w5_tok
+        summary.window_7d_tokens = w7_tok
+        summary.limit_5h_resets_at = b5_end
+        summary.limit_7d_resets_at = b7_end
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
         self._apply_custom_limits(summary)
