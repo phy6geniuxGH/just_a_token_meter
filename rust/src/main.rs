@@ -68,6 +68,7 @@ struct TokenMeterApp {
     hidden_providers: HashSet<String>,
     show_models: bool,
     show_charts: bool,
+    compact: bool,
     always_on_top: bool,
     theme_mode: ThemeMode,
     colorblind: bool,
@@ -95,6 +96,7 @@ impl TokenMeterApp {
             hidden_providers: HashSet::new(),
             show_models: true,
             show_charts: true,
+            compact: false,
             always_on_top: true,
             theme_mode: ThemeMode::Single,
             colorblind: false,
@@ -775,6 +777,17 @@ impl eframe::App for TokenMeterApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui
+                            .small_button(if self.compact { "▸" } else { "▾" })
+                            .on_hover_text("Toggle compact horizontal 5h view")
+                            .clicked()
+                        {
+                            self.compact = !self.compact;
+                            let target_h = if self.compact { 104.0 } else { 820.0 };
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                                396.0, target_h,
+                            )));
+                        }
+                        if ui
                             .small_button("PIN")
                             .on_hover_text("Toggle always on top")
                             .clicked()
@@ -875,6 +888,134 @@ impl eframe::App for TokenMeterApp {
             }
 
             ui.add_space(6.0);
+
+            if self.compact {
+                let vis: Vec<AgentSummary> = self
+                    .summaries
+                    .iter()
+                    .filter(|s| !self.hidden_providers.contains(&s.agent))
+                    .cloned()
+                    .collect();
+                if vis.is_empty() {
+                    ui.label(RichText::new("No active providers").size(10.0).color(text_muted));
+                } else {
+                    ui.columns(vis.len(), |cols| {
+                        for (i, s) in vis.iter().enumerate() {
+                            let pcol = self.provider_color(&s.agent, s.accent_rgb);
+                            let card_frame = egui::Frame::new()
+                                .fill(bg_card)
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(egui::Margin::same(6));
+                            card_frame.show(&mut cols[i], |ui| {
+                                ui.horizontal(|ui| {
+                                    Self::draw_provider_logo(ui, &s.logo_kind, pcol, 13.0);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if let Some(avail) = s.avail_5h_pct {
+                                                let pref = if s.limit_5h_is_live { "" } else { "~" };
+                                                let (txt, col) = if avail <= 10.0 {
+                                                    (
+                                                        format!("! {}{:.0}%", pref, avail),
+                                                        if self.colorblind {
+                                                            Color32::from_rgb(213, 94, 0)
+                                                        } else {
+                                                            Color32::from_rgb(239, 68, 68)
+                                                        },
+                                                    )
+                                                } else if avail <= 25.0 {
+                                                    (
+                                                        format!("{}{:.0}%", pref, avail),
+                                                        if self.colorblind {
+                                                            Color32::from_rgb(230, 159, 0)
+                                                        } else {
+                                                            Color32::from_rgb(245, 158, 11)
+                                                        },
+                                                    )
+                                                } else {
+                                                    (
+                                                        format!("{}{:.0}%", pref, avail),
+                                                        Color32::from_rgb(241, 245, 249),
+                                                    )
+                                                };
+                                                ui.label(RichText::new(txt).strong().size(10.5).color(col));
+                                            } else {
+                                                ui.label(RichText::new("5h").size(9.5).color(text_muted));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(3.0);
+                                let ratio = s
+                                    .avail_5h_pct
+                                    .map(|a| (a / 100.0).clamp(0.0, 1.0))
+                                    .unwrap_or(0.0);
+                                let bar_col = match s.avail_5h_pct {
+                                    Some(a) if a <= 10.0 => {
+                                        if self.colorblind {
+                                            Color32::from_rgb(213, 94, 0)
+                                        } else {
+                                            Color32::from_rgb(239, 68, 68)
+                                        }
+                                    }
+                                    Some(a) if a <= 25.0 => {
+                                        if self.colorblind {
+                                            Color32::from_rgb(230, 159, 0)
+                                        } else {
+                                            Color32::from_rgb(245, 158, 11)
+                                        }
+                                    }
+                                    _ => pcol,
+                                };
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 4.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    rect,
+                                    CornerRadius::same(2),
+                                    Color32::from_rgb(30, 38, 54),
+                                );
+                                if ratio > 0.0 {
+                                    let fw = (rect.width() * ratio).max(2.0);
+                                    p.rect_filled(
+                                        Rect::from_min_size(rect.min, Vec2::new(fw, 4.0)),
+                                        CornerRadius::same(2),
+                                        bar_col,
+                                    );
+                                }
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format_tokens(s.window_5h_tokens))
+                                            .size(8.5)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    );
+                                    if let Some(ts) = s.resets_5h_at {
+                                        let diff = (ts - Local::now().timestamp()).max(0);
+                                        let eta = if diff >= 3600 {
+                                            format!("↺{}h{}m", diff / 3600, (diff % 3600) / 60)
+                                        } else {
+                                            format!("↺{}m", (diff / 60).max(1))
+                                        };
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(eta).size(8.0).color(text_muted),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+                return;
+            }
 
             // Flush timeframe tabs
             ui.columns(5, |cols| {
@@ -1163,7 +1304,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([396.0, 820.0])
-            .with_min_inner_size([340.0, 320.0])
+            .with_min_inner_size([340.0, 96.0])
             .with_decorations(false)
             .with_always_on_top()
             .with_resizable(true),
