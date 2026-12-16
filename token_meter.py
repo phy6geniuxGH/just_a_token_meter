@@ -174,10 +174,26 @@ def platform_cursor(kind: str) -> str:
     }.get(kind, "arrow")
 
 
-def get_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
-    """Returns usable desktop work area (left, top, right, bottom) excluding Windows taskbar."""
+def get_work_area(
+    root: tk.Tk | tk.Toplevel, point: tuple[int, int] | None = None
+) -> tuple[int, int, int, int]:
+    """Returns usable work area (left, top, right, bottom) of the monitor containing `point` or `root`."""
+    if point is not None:
+        px, py = int(point[0]), int(point[1])
+    else:
+        try:
+            px = int(root.winfo_x() + max(1, root.winfo_width()) // 2)
+            py = int(root.winfo_y() + max(1, root.winfo_height()) // 2)
+        except Exception:
+            px, py = 0, 0
+
     if sys.platform == "win32":
         try:
+            from ctypes import wintypes
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
             class RECT(ctypes.Structure):
                 _fields_ = [
                     ("left", ctypes.c_long),
@@ -185,12 +201,44 @@ def get_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
                     ("right", ctypes.c_long),
                     ("bottom", ctypes.c_long),
                 ]
-            rect = RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", RECT),
+                    ("rcWork", RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+            # MONITOR_DEFAULTTONEAREST = 2
+            hmon = user32.MonitorFromPoint(POINT(px, py), 2)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    return (
+                        int(mi.rcWork.left),
+                        int(mi.rcWork.top),
+                        int(mi.rcWork.right),
+                        int(mi.rcWork.bottom),
+                    )
         except Exception:
             pass
-    return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48)
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    # On macOS/Linux multi-monitor setups, avoid snapping coordinates outside primary monitor
+    if px < 0 or px >= sw or py < 0 or py >= sh:
+        vx = (px // max(1, sw)) * sw
+        vy = (py // max(1, sh)) * sh
+        return (vx, vy, vx + sw, vy + sh - 48)
+    return (0, 0, sw, sh - 48)
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -254,14 +302,17 @@ class HoverTooltip:
             lbl.pack(padx=1, pady=1)
 
             tw.update_idletasks()
-            sw = tw.winfo_screenwidth()
-            sh = tw.winfo_screenheight()
+            wl, wt, wr, wb = get_work_area(tw, point=(x, self.widget.winfo_rooty()))
             tw_w = tw.winfo_reqwidth()
             tw_h = tw.winfo_reqheight()
-            if x + tw_w > sw - 8:
-                x = max(8, sw - tw_w - 8)
-            if y + tw_h > sh - 8:
-                y = max(8, self.widget.winfo_rooty() - tw_h - 6)
+            if x + tw_w > wr - 8:
+                x = max(wl + 8, wr - tw_w - 8)
+            elif x < wl + 8:
+                x = wl + 8
+            if y + tw_h > wb - 8:
+                y = max(wt + 8, self.widget.winfo_rooty() - tw_h - 6)
+            elif y < wt + 8:
+                y = wt + 8
             tw.geometry(f"+{x}+{y}")
             self._tip_win = tw
         except Exception:
@@ -886,18 +937,20 @@ class TokenMeterApp:
 
     def _position_window(self) -> None:
         self.root.update_idletasks()
-        wl, wt, wr, wb = get_work_area(self.root)
         w = max(340, self.root.winfo_width() or self.window_width)
         h = max(200, self.root.winfo_height() or self.root.winfo_reqheight())
 
         x = self.cfg.get("x")
         y = self.cfg.get("y")
         if x is None or y is None:
+            wl, wt, wr, wb = get_work_area(self.root, point=(0, 0))
             x = max(wl + 16, wr - w - 20)
             y = max(wt + 16, wb - h - 16)
         else:
-            x = max(wl - w + 60, min(int(x), wr - 60))
-            y = max(wt, min(int(y), wb - h - 8))
+            ix, iy = int(x), int(y)
+            wl, wt, wr, wb = get_work_area(self.root, point=(ix + w // 2, iy + h // 2))
+            x = max(wl - w + 60, min(ix, wr - 60))
+            y = max(wt, min(iy, wb - h - 8))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _make_icon_btn(
@@ -1671,7 +1724,9 @@ class TokenMeterApp:
     def _anchor_dropdown(self, win: tk.Toplevel, anchor_widget: tk.Widget) -> None:
         """Positions a frameless dropdown cleanly right below `anchor_widget`, clamped inside work area."""
         win.update_idletasks()
-        wl, wt, wr, wb = get_work_area(self.root)
+        wl, wt, wr, wb = get_work_area(
+            self.root, point=(anchor_widget.winfo_rootx(), anchor_widget.winfo_rooty())
+        )
         dw = win.winfo_reqwidth()
         dh = win.winfo_reqheight()
         # Align right edge of dropdown with right edge of main widget for clean flush look
@@ -2076,9 +2131,11 @@ class TokenMeterApp:
 
         x = self.root.winfo_x()
         y = self.root.winfo_y()
-        # Keep widget strictly above the Windows taskbar
+        # Keep widget strictly within its current monitor's usable work area
         if y + h > wb - 8:
             y = max(wt + 4, wb - h - 8)
+        elif y < wt:
+            y = wt + 4
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
