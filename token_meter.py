@@ -33,6 +33,7 @@ from collectors import (
     AgentSummary,
     UsageCollector,
     format_relative_time,
+    format_reset_countdown,
     format_reset_time_and_eta,
     format_tokens,
 )
@@ -174,10 +175,26 @@ def platform_cursor(kind: str) -> str:
     }.get(kind, "arrow")
 
 
-def get_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
-    """Returns usable desktop work area (left, top, right, bottom) excluding Windows taskbar."""
+def get_work_area(
+    root: tk.Tk | tk.Toplevel, point: tuple[int, int] | None = None
+) -> tuple[int, int, int, int]:
+    """Returns usable work area (left, top, right, bottom) of the monitor containing `point` or `root`."""
+    if point is not None:
+        px, py = int(point[0]), int(point[1])
+    else:
+        try:
+            px = int(root.winfo_x() + max(1, root.winfo_width()) // 2)
+            py = int(root.winfo_y() + max(1, root.winfo_height()) // 2)
+        except Exception:
+            px, py = 0, 0
+
     if sys.platform == "win32":
         try:
+            from ctypes import wintypes
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
             class RECT(ctypes.Structure):
                 _fields_ = [
                     ("left", ctypes.c_long),
@@ -185,12 +202,44 @@ def get_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
                     ("right", ctypes.c_long),
                     ("bottom", ctypes.c_long),
                 ]
-            rect = RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", RECT),
+                    ("rcWork", RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            user32 = ctypes.windll.user32
+            user32.MonitorFromPoint.argtypes = [POINT, wintypes.DWORD]
+            user32.MonitorFromPoint.restype = wintypes.HMONITOR
+            user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+            # MONITOR_DEFAULTTONEAREST = 2
+            hmon = user32.MonitorFromPoint(POINT(px, py), 2)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    return (
+                        int(mi.rcWork.left),
+                        int(mi.rcWork.top),
+                        int(mi.rcWork.right),
+                        int(mi.rcWork.bottom),
+                    )
         except Exception:
             pass
-    return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48)
+
+    sw = root.winfo_screenwidth()
+    sh = root.winfo_screenheight()
+    # On macOS/Linux multi-monitor setups, avoid snapping coordinates outside primary monitor
+    if px < 0 or px >= sw or py < 0 or py >= sh:
+        vx = (px // max(1, sw)) * sw
+        vy = (py // max(1, sh)) * sh
+        return (vx, vy, vx + sw, vy + sh - 48)
+    return (0, 0, sw, sh - 48)
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -254,14 +303,17 @@ class HoverTooltip:
             lbl.pack(padx=1, pady=1)
 
             tw.update_idletasks()
-            sw = tw.winfo_screenwidth()
-            sh = tw.winfo_screenheight()
+            wl, wt, wr, wb = get_work_area(tw, point=(x, self.widget.winfo_rooty()))
             tw_w = tw.winfo_reqwidth()
             tw_h = tw.winfo_reqheight()
-            if x + tw_w > sw - 8:
-                x = max(8, sw - tw_w - 8)
-            if y + tw_h > sh - 8:
-                y = max(8, self.widget.winfo_rooty() - tw_h - 6)
+            if x + tw_w > wr - 8:
+                x = max(wl + 8, wr - tw_w - 8)
+            elif x < wl + 8:
+                x = wl + 8
+            if y + tw_h > wb - 8:
+                y = max(wt + 8, self.widget.winfo_rooty() - tw_h - 6)
+            elif y < wt + 8:
+                y = wt + 8
             tw.geometry(f"+{x}+{y}")
             self._tip_win = tw
         except Exception:
@@ -886,18 +938,20 @@ class TokenMeterApp:
 
     def _position_window(self) -> None:
         self.root.update_idletasks()
-        wl, wt, wr, wb = get_work_area(self.root)
         w = max(340, self.root.winfo_width() or self.window_width)
         h = max(200, self.root.winfo_height() or self.root.winfo_reqheight())
 
         x = self.cfg.get("x")
         y = self.cfg.get("y")
         if x is None or y is None:
+            wl, wt, wr, wb = get_work_area(self.root, point=(0, 0))
             x = max(wl + 16, wr - w - 20)
             y = max(wt + 16, wb - h - 16)
         else:
-            x = max(wl - w + 60, min(int(x), wr - 60))
-            y = max(wt, min(int(y), wb - h - 8))
+            ix, iy = int(x), int(y)
+            wl, wt, wr, wb = get_work_area(self.root, point=(ix + w // 2, iy + h // 2))
+            x = max(wl - w + 60, min(ix, wr - 60))
+            y = max(wt, min(iy, wb - h - 8))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _make_icon_btn(
@@ -915,7 +969,7 @@ class TokenMeterApp:
             bg=self.palette.bg_root,
             fg=self.palette.text_secondary,
             font=("Segoe UI Semibold", 7) if small else ("Segoe UI", 9, "bold"),
-            padx=4,
+            padx=2 if small else 3,
             pady=1,
             cursor="hand2",
         )
@@ -1134,7 +1188,7 @@ class TokenMeterApp:
             bg=self.palette.bg_root,
             fg=LIVE_DOT_ON,
             font=("Segoe UI Semibold", 7),
-            padx=5,
+            padx=3,
             cursor="hand2",
         )
         self.live_lbl.bind("<Button-1>", lambda _e: self._cycle_refresh_rate())
@@ -1177,7 +1231,7 @@ class TokenMeterApp:
             bg=self.palette.bg_root,
             fg=self.palette.accent if self.show_models else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
-            padx=4,
+            padx=2,
             pady=1,
             cursor="hand2",
         )
@@ -1191,7 +1245,7 @@ class TokenMeterApp:
             bg=self.palette.bg_root,
             fg=self.palette.accent if self.show_charts else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
-            padx=4,
+            padx=2,
             pady=1,
             cursor="hand2",
         )
@@ -1215,7 +1269,7 @@ class TokenMeterApp:
             bg=self.palette.bg_root,
             fg=self.palette.accent if self.always_on_top else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
-            padx=4,
+            padx=2,
             pady=1,
             cursor="hand2",
         )
@@ -1227,7 +1281,7 @@ class TokenMeterApp:
             self.ctrl_frame,
             "▸" if self.compact else "▾",
             self._toggle_compact,
-            tooltip="Toggle compact 1-row pill mode (Esc)",
+            tooltip="Toggle compact horizontal 5h view (Esc)",
         )
         self.compact_btn.pack(side="left")
 
@@ -1245,25 +1299,13 @@ class TokenMeterApp:
         self._bind_drag(self.compact_frame)
 
         self.compact_pills_container = tk.Frame(self.compact_frame, bg=self.palette.bg_root)
-        self.compact_pills_container.pack(side="left", fill="x", expand=True)
+        self.compact_pills_container.pack(fill="x", expand=True)
         self._bind_drag(self.compact_pills_container)
 
-        self.compact_pills: dict[str, tuple[tk.Frame, tk.Label, tk.Label, str]] = {}
+        # agent -> dict of compact panel widgets & metadata
+        self.compact_pills: dict[str, dict[str, Any]] = {}
         self.compact_labels: dict[str, tk.Label] = {}
-
-        self.compact_tf_lbl = tk.Label(
-            self.compact_frame,
-            text=TIMEFRAME_LABELS[self.timeframe],
-            bg=self.palette.bg_pill,
-            fg=self.palette.text_secondary,
-            font=("Segoe UI", 8),
-            padx=6,
-            pady=2,
-            cursor="hand2",
-        )
-        self.compact_tf_lbl.bind("<Button-1>", lambda _e: self._cycle_timeframe())
-        self.compact_tf_lbl.pack(side="right")
-        attach_tooltip(self.compact_tf_lbl, "Click to cycle timeframe (5h / Today / 7d / 30d / All)")
+        self.compact_tf_lbl = tk.Label(self.compact_frame, text="5h")  # hidden compatibility ref
 
     def _build_expanded_body(self) -> None:
         self.expanded_frame = tk.Frame(self.container, bg=self.palette.bg_root)
@@ -1564,11 +1606,20 @@ class TokenMeterApp:
 
         self.compact_frame.config(bg=palette.bg_root)
         self.compact_pills_container.config(bg=palette.bg_root)
-        for agent_k, (pill, dot, lbl, base_col) in self.compact_pills.items():
-            pill.config(bg=palette.bg_card)
-            dot.config(bg=palette.bg_card, fg=provider_color(agent_k, base_col, palette.colorblind))
-            lbl.config(bg=palette.bg_card, fg=palette.text_primary)
-        self.compact_tf_lbl.config(bg=palette.bg_pill, fg=palette.text_secondary)
+        for agent_k, cp in self.compact_pills.items():
+            pcol = provider_color(agent_k, cp["base_col"], palette.colorblind)
+            cp["border"].config(bg=palette.border)
+            cp["panel"].config(bg=palette.bg_card)
+            cp["top"].config(bg=palette.bg_card)
+            cp["bot"].config(bg=palette.bg_card)
+            cp["logo"].config(bg=palette.bg_card)
+            cp["logo"].delete("all")
+            draw_provider_logo(cp["logo"], cp["logo_kind"], pcol, palette.bg_card, size=12)
+            cp["pct_lbl"].config(bg=palette.bg_card)
+            cp["tok_lbl"].config(bg=palette.bg_card, fg=palette.text_secondary)
+            cp["eta_lbl"].config(bg=palette.bg_card, fg=palette.text_muted)
+            cp["bar"].config(bg=palette.bg_card)
+            self._redraw_compact_bar(cp, palette)
 
         self.expanded_frame.config(bg=palette.bg_root)
         self.scroll_canvas.config(bg=palette.bg_root)
@@ -1671,7 +1722,9 @@ class TokenMeterApp:
     def _anchor_dropdown(self, win: tk.Toplevel, anchor_widget: tk.Widget) -> None:
         """Positions a frameless dropdown cleanly right below `anchor_widget`, clamped inside work area."""
         win.update_idletasks()
-        wl, wt, wr, wb = get_work_area(self.root)
+        wl, wt, wr, wb = get_work_area(
+            self.root, point=(anchor_widget.winfo_rootx(), anchor_widget.winfo_rooty())
+        )
         dw = win.winfo_reqwidth()
         dh = win.winfo_reqheight()
         # Align right edge of dropdown with right edge of main widget for clean flush look
@@ -2055,7 +2108,7 @@ class TokenMeterApp:
         wl, wt, wr, wb = get_work_area(self.root)
         work_h = max(320, wb - wt - 16)
         if self.compact:
-            w = 350
+            w = max(360, self.window_width)
             h = self.root.winfo_reqheight()
         else:
             w = self.window_width
@@ -2076,9 +2129,11 @@ class TokenMeterApp:
 
         x = self.root.winfo_x()
         y = self.root.winfo_y()
-        # Keep widget strictly above the Windows taskbar
+        # Keep widget strictly within its current monitor's usable work area
         if y + h > wb - 8:
             y = max(wt + 4, wb - h - 8)
+        elif y < wt:
+            y = wt + 4
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
 
@@ -2175,8 +2230,7 @@ class TokenMeterApp:
             fg=self.palette.text_primary,
             font=("Segoe UI Semibold", 8),
             padx=12,
-            pady=(8, 2),
-        ).grid(row=0, column=0, columnspan=5, sticky="w")
+        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(8, 2))
 
         tk.Label(
             body,
@@ -2186,8 +2240,7 @@ class TokenMeterApp:
             font=("Segoe UI", 7),
             justify="left",
             padx=12,
-            pady=(0, 6),
-        ).grid(row=1, column=0, columnspan=5, sticky="w")
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(0, 6))
 
         tk.Label(
             body, text="Provider", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
@@ -2206,7 +2259,7 @@ class TokenMeterApp:
         ).grid(row=2, column=4, padx=(4, 12), pady=2)
 
         limits = self.cfg.get("custom_limits") or {}
-        summaries_by_agent = {s.agent: s for s in self.last_summaries}
+        summaries_by_agent = {s.agent: s for s in self._summaries}
         entries: dict[str, tuple[tk.Entry, tk.Entry, tk.Entry, tk.Entry]] = {}
         for row_idx, (key, label) in enumerate((("claude", "Claude"), ("gemini", "Google AI")), start=3):
             cur = limits.get(key) or DEFAULT_CUSTOM_LIMITS[key]
@@ -2449,8 +2502,18 @@ class TokenMeterApp:
             var.set(True)
         self._sync_provider_visibility()
 
+    def _redraw_compact_bar(self, cp: dict[str, Any], palette: ThemePalette) -> None:
+        bar: tk.Canvas = cp["bar"]
+        bar.delete("all")
+        w = max(24, bar.winfo_width() if bar.winfo_width() > 2 else 96)
+        h = 4
+        bar.create_rectangle(0, 0, w, h, fill=palette.bg_bar_track, outline="")
+        ratio = float(cp.get("ratio") or 0.0)
+        if ratio > 0.0:
+            fw = max(2, int(w * max(0.0, min(1.0, ratio))))
+            bar.create_rectangle(0, 0, fw, h, fill=cp.get("bar_color") or palette.accent, outline="")
+
     def _ensure_provider_widgets(self, summaries: list[AgentSummary]) -> None:
-        short_map = {"claude": "C", "codex": "O", "gemini": "G"}
         for idx, s in enumerate(summaries):
             if s.agent not in self.cards:
                 card = AgentCard(
@@ -2467,43 +2530,95 @@ class TokenMeterApp:
                 card.set_models_visible(self.show_models)
                 self.cards[s.agent] = card
             if s.agent not in self.compact_pills:
-                short = short_map.get(s.agent, s.display_name[:1].upper())
-                pill = tk.Frame(self.compact_pills_container, bg=self.palette.bg_card, padx=7, pady=3)
+                border = tk.Frame(self.compact_pills_container, bg=self.palette.border, padx=1, pady=1)
+                panel = tk.Frame(border, bg=self.palette.bg_card, padx=6, pady=4)
+                panel.pack(fill="both", expand=True)
+
+                top = tk.Frame(panel, bg=self.palette.bg_card)
+                top.pack(fill="x")
                 pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
-                dot = tk.Label(
-                    pill, text="●", bg=self.palette.bg_card, fg=pcol, font=("Segoe UI", 8)
+                logo = tk.Canvas(
+                    top, width=12, height=12, bg=self.palette.bg_card, highlightthickness=0
                 )
-                dot.pack(side="left", padx=(0, 3))
-                lbl = tk.Label(
-                    pill,
-                    text=f"{short} 0",
+                logo.pack(side="left", padx=(0, 4))
+                draw_provider_logo(logo, s.logo_kind, pcol, self.palette.bg_card, size=12)
+
+                pct_lbl = tk.Label(
+                    top,
+                    text="—",
                     bg=self.palette.bg_card,
                     fg=self.palette.text_primary,
                     font=("Consolas", 9, "bold"),
                 )
-                lbl.pack(side="left")
-                self._bind_drag(pill)
-                self._bind_drag(dot)
-                self._bind_drag(lbl)
-                self.compact_pills[s.agent] = (pill, dot, lbl, s.accent_color)
-                self.compact_labels[s.agent] = lbl
+                pct_lbl.pack(side="right")
+
+                bar = tk.Canvas(
+                    panel, width=40, height=4, bg=self.palette.bg_card, highlightthickness=0
+                )
+                bar.pack(fill="x", pady=(4, 3))
+
+                bot = tk.Frame(panel, bg=self.palette.bg_card)
+                bot.pack(fill="x")
+                tok_lbl = tk.Label(
+                    bot,
+                    text="0",
+                    bg=self.palette.bg_card,
+                    fg=self.palette.text_secondary,
+                    font=("Consolas", 7),
+                )
+                tok_lbl.pack(side="left")
+                eta_lbl = tk.Label(
+                    bot,
+                    text="",
+                    bg=self.palette.bg_card,
+                    fg=self.palette.text_muted,
+                    font=("Consolas", 7),
+                )
+                eta_lbl.pack(side="right")
+
+                cp: dict[str, Any] = {
+                    "border": border,
+                    "panel": panel,
+                    "top": top,
+                    "bot": bot,
+                    "logo": logo,
+                    "logo_kind": s.logo_kind,
+                    "base_col": s.accent_color,
+                    "pct_lbl": pct_lbl,
+                    "bar": bar,
+                    "tok_lbl": tok_lbl,
+                    "eta_lbl": eta_lbl,
+                    "ratio": 0.0,
+                    "bar_color": pcol,
+                }
+                bar.bind("<Configure>", lambda _e, ref=cp: self._redraw_compact_bar(ref, self.palette))
+                for w in (border, panel, top, bot, logo, pct_lbl, bar, tok_lbl, eta_lbl):
+                    self._bind_drag(w)
+                self.compact_pills[s.agent] = cp
+                self.compact_labels[s.agent] = tok_lbl
 
     def _sync_provider_visibility(self) -> None:
         for card in self.cards.values():
             card.pack_forget()
-        for pill, _d, _l, _c in self.compact_pills.values():
-            pill.pack_forget()
+        for cp in self.compact_pills.values():
+            cp["border"].pack_forget()
         self.empty_lbl.pack_forget()
 
         visible_summaries = [s for s in self._summaries if s.agent not in self.hidden_providers]
+        last_v = len(visible_summaries) - 1
         for idx, s in enumerate(visible_summaries):
             card = self.cards.get(s.agent)
             if card:
                 card.card_index = idx
                 card.pack(fill="x", pady=(0, 6))
-            pill_tuple = self.compact_pills.get(s.agent)
-            if pill_tuple:
-                pill_tuple[0].pack(side="left", padx=(0, 6))
+            cp = self.compact_pills.get(s.agent)
+            if cp:
+                cp["border"].pack(
+                    side="left",
+                    fill="both",
+                    expand=True,
+                    padx=(0, 0 if idx == last_v else 5),
+                )
 
         if not visible_summaries:
             self.empty_lbl.pack(fill="x", pady=(0, 6))
@@ -2529,15 +2644,42 @@ class TokenMeterApp:
         total_5h_all = sum(s.window_5h_tokens for s in summaries)
         total_7d_all = sum(s.window_7d_tokens for s in summaries)
 
-        short_map = {"claude": "C", "codex": "O", "gemini": "G"}
+        warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
+        warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
+
         for s in summaries:
             card = self.cards.get(s.agent)
             if card:
                 card.update_data(s, total_5h_all, total_7d_all)
-            clbl = self.compact_labels.get(s.agent)
-            if clbl:
-                short = short_map.get(s.agent, s.display_name[:1].upper())
-                clbl.config(text=f"{short} {format_tokens(s.total_tokens)}")
+            cp = self.compact_pills.get(s.agent)
+            if cp:
+                pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
+                if s.avail_5h_pct is not None:
+                    avail = max(0.0, min(100.0, float(s.avail_5h_pct)))
+                    prefix = "" if s.limit_5h_is_live else "~"
+                    if avail <= 10.0:
+                        txt_col = warn_red
+                        bar_col = warn_red
+                        pct_txt = f"! {prefix}{avail:.0f}%"
+                    elif avail <= 25.0:
+                        txt_col = warn_amber
+                        bar_col = warn_amber
+                        pct_txt = f"{prefix}{avail:.0f}%"
+                    else:
+                        txt_col = self.palette.text_primary
+                        bar_col = pcol
+                        pct_txt = f"{prefix}{avail:.0f}%"
+                    cp["pct_lbl"].config(text=pct_txt, fg=txt_col)
+                    cp["ratio"] = avail / 100.0
+                    cp["bar_color"] = bar_col
+                else:
+                    cp["pct_lbl"].config(text="5h", fg=self.palette.text_muted)
+                    cp["ratio"] = (s.window_5h_tokens / total_5h_all) if total_5h_all > 0 else 0.0
+                    cp["bar_color"] = pcol
+                cp["tok_lbl"].config(text=format_tokens(s.window_5h_tokens))
+                eta = format_reset_countdown(s.limit_5h_resets_at)
+                cp["eta_lbl"].config(text=f"↺{eta}" if eta else "")
+                self._redraw_compact_bar(cp, self.palette)
 
         self._sync_provider_visibility()
         self.status_lbl.config(text=f"Updated {datetime.now().strftime('%H:%M:%S')}")
