@@ -4,8 +4,8 @@ mod collectors;
 
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use collectors::{
-    collect_all, format_relative_time, format_reset_time_and_eta, format_tokens, AgentSummary,
-    CustomCaps, Timeframe,
+    collect_all, format_relative_time, format_reset_time_and_eta, format_tokens,
+    sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
 };
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -85,6 +85,10 @@ struct TokenMeterApp {
     // Refresh
     last_refresh: Instant,
     rx: Option<Receiver<Vec<AgentSummary>>>,
+    live_cli_sync: bool,
+    live_cli_quotas: LiveQuotaMap,
+    cli_sync_rx: Option<Receiver<LiveQuotaMap>>,
+    last_cli_sync: Instant,
     start_time: Instant,
 }
 
@@ -110,6 +114,10 @@ impl TokenMeterApp {
             heatmap_filter: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
             rx: None,
+            live_cli_sync: false,
+            live_cli_quotas: HashMap::new(),
+            cli_sync_rx: None,
+            last_cli_sync: Instant::now() - Duration::from_secs(600),
             start_time: Instant::now(),
         };
         app.trigger_refresh();
@@ -122,12 +130,26 @@ impl TokenMeterApp {
         }
         let tf = self.timeframe;
         let caps = self.caps.clone();
+        let live_cli = self.live_cli_quotas.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.last_refresh = Instant::now();
         thread::spawn(move || {
-            let data = collect_all(tf, &caps);
+            let data = collect_all(tf, &caps, &live_cli);
             let _ = tx.send(data);
+        });
+    }
+
+    fn trigger_cli_sync(&mut self) {
+        if self.cli_sync_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.cli_sync_rx = Some(rx);
+        self.last_cli_sync = Instant::now();
+        thread::spawn(move || {
+            let synced = sync_live_cli_quotas();
+            let _ = tx.send(synced);
         });
     }
 
@@ -730,6 +752,18 @@ fn hsv_to_color32(h: f32, s: f32, v: f32) -> Color32 {
 
 impl eframe::App for TokenMeterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.cli_sync_rx {
+            if let Ok(synced) = rx.try_recv() {
+                for (k, v) in synced {
+                    self.live_cli_quotas.insert(k, v);
+                }
+                self.cli_sync_rx = None;
+                self.trigger_refresh();
+            }
+        }
+        if self.live_cli_sync && self.last_cli_sync.elapsed() >= Duration::from_secs(300) {
+            self.trigger_cli_sync();
+        }
         if let Some(rx) = &self.rx {
             if let Ok(data) = rx.try_recv() {
                 self.summaries = data;
@@ -818,7 +852,7 @@ impl eframe::App for TokenMeterApp {
                         ui.menu_button("CAP▾", |ui| {
                             ui.label(RichText::new("Caps in Millions (0 = hide %)").strong().size(10.0));
                             ui.label(
-                                RichText::new("OpenAI syncs live; Claude & Google AI estimate from caps.")
+                                RichText::new("Reads Codex/Orca/Claude local caches (offline).")
                                     .size(9.0)
                                     .color(text_muted),
                             );
@@ -840,6 +874,20 @@ impl eframe::App for TokenMeterApp {
                                 if ui.button("Defaults").clicked() {
                                     self.caps = CustomCaps::default();
                                     self.trigger_refresh();
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut self.live_cli_sync, "Auto CLI Sync (5m)")
+                                    .changed()
+                                    && self.live_cli_sync
+                                {
+                                    self.trigger_cli_sync();
+                                }
+                                if ui.button("Sync Now").clicked() {
+                                    self.trigger_cli_sync();
                                     ui.close_menu();
                                 }
                             });

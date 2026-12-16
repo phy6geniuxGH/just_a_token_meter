@@ -101,6 +101,7 @@ def load_config() -> dict[str, Any]:
         },
         "limits_initialized": True,
         "limits_version": 2,
+        "live_cli_sync": False,
         "hidden_providers": [],
         "theme": default_theme_config(),
     }
@@ -835,6 +836,9 @@ class TokenMeterApp:
         self.compact: bool = bool(self.cfg["compact"])
         self.show_models: bool = bool(self.cfg["show_models"])
         self.show_charts: bool = bool(self.cfg.get("show_charts", True))
+        self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
+        self._cli_sync_running: bool = False
+        self._cli_sync_job: str | None = None
         self.opacity_idx: int = int(self.cfg["opacity_idx"])
         self.refresh_ms: int = int(self.cfg["refresh_ms"])
         self.hidden_providers: set[str] = set(self.cfg.get("hidden_providers") or [])
@@ -914,6 +918,9 @@ class TokenMeterApp:
         self.trigger_refresh()
         self.root.after(100, self._poll_queue)
         self._arm_refresh_timer()
+        if self.live_cli_sync:
+            self._trigger_live_cli_sync()
+            self._arm_cli_sync_timer()
         self._sync_animation_loop()
         self.root.after(70, self._tick_eye_and_gauge)
 
@@ -2234,7 +2241,7 @@ class TokenMeterApp:
 
         tk.Label(
             body,
-            text="OpenAI syncs live from local logs. For Claude / Google AI,\nenter official % left to auto-calibrate your plan cap.",
+            text="Reads local Codex/Orca/Claude caches automatically (offline).\nFor manual calibration, enter official % left or use CLI Sync below.",
             bg=self.palette.bg_root,
             fg=self.palette.text_muted,
             font=("Segoe UI", 7),
@@ -2336,7 +2343,7 @@ class TokenMeterApp:
                 p7.delete(0, "end")
 
         btn_row = tk.Frame(body, bg=self.palette.bg_root)
-        btn_row.grid(row=5, column=0, columnspan=5, pady=(8, 10))
+        btn_row.grid(row=5, column=0, columnspan=5, pady=(8, 6))
         tk.Button(
             btn_row,
             text="Save / Calibrate",
@@ -2370,6 +2377,50 @@ class TokenMeterApp:
             pady=3,
             cursor="hand2",
         ).pack(side="left", padx=4)
+
+        sync_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
+        sync_row.grid(row=6, column=0, columnspan=5, sticky="ew", padx=10, pady=(2, 10))
+        sync_var = tk.BooleanVar(value=self.live_cli_sync)
+
+        def _toggle_cli_sync() -> None:
+            self.live_cli_sync = bool(sync_var.get())
+            self.cfg["live_cli_sync"] = self.live_cli_sync
+            save_config(self.cfg)
+            if self.live_cli_sync:
+                self._trigger_live_cli_sync()
+                self._arm_cli_sync_timer()
+            elif self._cli_sync_job is not None:
+                try:
+                    self.root.after_cancel(self._cli_sync_job)
+                except Exception:
+                    pass
+                self._cli_sync_job = None
+
+        tk.Checkbutton(
+            sync_row,
+            text="Auto Live CLI Sync (5m, opt-in)",
+            variable=sync_var,
+            command=_toggle_cli_sync,
+            bg=self.palette.bg_card,
+            fg=self.palette.text_primary,
+            selectcolor=self.palette.bg_root,
+            activebackground=self.palette.bg_card,
+            activeforeground=self.palette.text_primary,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            sync_row,
+            text="Sync Now",
+            command=lambda: (self._trigger_live_cli_sync(), self._close_dropdowns()),
+            bg=self.palette.bg_pill_active,
+            fg=self.palette.text_primary,
+            relief="flat",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        ).pack(side="right")
 
         self._anchor_dropdown(win, self.cap_btn)
         win.bind("<Escape>", lambda _e: self._close_dropdowns())
@@ -2439,11 +2490,44 @@ class TokenMeterApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _arm_cli_sync_timer(self) -> None:
+        if self._cli_sync_job is not None:
+            try:
+                self.root.after_cancel(self._cli_sync_job)
+            except Exception:
+                pass
+            self._cli_sync_job = None
+        if self.live_cli_sync:
+            self._cli_sync_job = self.root.after(300_000, self._cli_sync_tick)
+
+    def _cli_sync_tick(self) -> None:
+        self._cli_sync_job = None
+        if self.live_cli_sync:
+            self._trigger_live_cli_sync()
+            self._arm_cli_sync_timer()
+
+    def _trigger_live_cli_sync(self) -> None:
+        if self._cli_sync_running:
+            return
+        self._cli_sync_running = True
+        self.status_lbl.config(text="Syncing CLI quota…")
+
+        def _worker() -> None:
+            try:
+                self.collector.sync_live_cli_quotas()
+            finally:
+                self._cli_sync_running = False
+                self._result_queue.put(("__cli_sync_done__", None, None))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _poll_queue(self) -> None:
         try:
             while True:
                 tf, summaries, err = self._result_queue.get_nowait()
-                if err is not None:
+                if tf == "__cli_sync_done__":
+                    self.trigger_refresh()
+                elif err is not None:
                     self._on_data_error(err)
                 elif summaries is not None:
                     self._on_data_ready(tf, summaries)
