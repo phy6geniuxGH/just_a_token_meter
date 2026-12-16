@@ -134,7 +134,7 @@ token_meter/
 
 ## Privacy & Safety Guarantee (100% Local, Zero Data Extraction)
 
-- **No network calls — ever:** Token Meter does **not** extract personal information, does **not** connect to the internet, and does **not** send any data, telemetry, analytics, or logs anywhere.
+- **100% local & offline by default:** Token Meter does **not** extract personal information and does **not** send any data, telemetry, analytics, or logs anywhere. By default it makes zero network calls — reading only local CLI session logs and non-secret quota caches (Codex, Claude, and Orca if installed). An optional, **opt-in** *Live CLI Sync* toggle in `CAP▾` (OFF by default) lets you run your own locally installed `agy usage --json` CLI when you want live quota sync on machines without Orca.
 - **No secrets touched:** API keys, OAuth tokens, prompt contents, and personal messages are never read, stored, or transmitted. Only non-secret token counters, timestamps, model names, and optional subscription tier labels (`Pro` / `Plus`) are read locally in read-only mode.
 - **Clean & transparent:** The entire Python and Rust source code is open and readable so you can verify everything yourself. Local preferences (window position, width, hidden providers, theme, custom token budgets) are stored only on your own machine in `config.json` (excluded from Git).
 

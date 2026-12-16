@@ -10,9 +10,13 @@ Supports:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
 import sqlite3
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -397,8 +401,170 @@ class UsageCollector:
         self.custom_limits = custom_limits or {}
         self._claude_cache = _FileCache()
         self._claude_meta_cache = _FileCache()
+        self._orca_cache = _FileCache()
         self._codex_cache = _FileCache()
         self._gemini_cache = _FileCache()
+        # Opt-in live CLI sync results: agent -> {"5h": (ts, used_pct, resets_at), "7d": ...}
+        self._live_cli_quotas: dict[str, dict[str, tuple[float, float, float | None]]] = {}
+
+    def _find_orca_readings_path(self) -> pathlib.Path | None:
+        """Locates Orca's local non-secret usage readings cache if installed (100% offline)."""
+        candidates: list[pathlib.Path] = []
+        if sys.platform == "win32":
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                candidates.append(pathlib.Path(appdata) / "orca" / "orca-usage-readings.json")
+            candidates.append(self.home / "AppData" / "Roaming" / "orca" / "orca-usage-readings.json")
+        elif sys.platform == "darwin":
+            candidates.append(
+                self.home / "Library" / "Application Support" / "orca" / "orca-usage-readings.json"
+            )
+        else:
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            if xdg:
+                candidates.append(pathlib.Path(xdg) / "orca" / "orca-usage-readings.json")
+            candidates.append(self.home / ".config" / "orca" / "orca-usage-readings.json")
+        for p in candidates:
+            if p.exists() and p.is_file():
+                return p
+        return None
+
+    def _read_orca_quota_cache(self) -> dict[str, dict[str, tuple[float, float, float | None]]]:
+        """Safely reads only [recorded_ts, used_pct, resets_at] from local orca-usage-readings.json."""
+        path = self._find_orca_readings_path()
+        if path is None:
+            return {}
+        hit, cached = self._orca_cache.get(path)
+        if hit:
+            return cached
+
+        out: dict[str, dict[str, tuple[float, float, float | None]]] = {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            series = data.get("series") if isinstance(data, dict) else None
+            if isinstance(series, dict):
+                for key, entry in series.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    pts = entry.get("points")
+                    if not isinstance(pts, list) or not pts:
+                        continue
+                    last = pts[-1]
+                    if not isinstance(last, list) or len(last) < 2:
+                        continue
+                    parts = str(key).split("|")
+                    if len(parts) < 4:
+                        continue
+                    prov = parts[1].strip().lower()
+                    bucket = parts[3].strip().lower()
+                    if prov == "claude":
+                        agent = "claude"
+                        win = "5h" if bucket == "session" else ("7d" if bucket == "weekly" else "")
+                    elif prov == "antigravity":
+                        agent = "gemini"
+                        win = "5h" if bucket == "gemini-5h" else ("7d" if bucket == "gemini-weekly" else "")
+                    elif prov == "codex":
+                        agent = "codex"
+                        win = "5h" if bucket == "session" else ("7d" if bucket == "weekly" else "")
+                    else:
+                        continue
+                    if not win:
+                        continue
+                    rec_ts = _parse_iso_timestamp(last[0]) or 0.0
+                    used_pct = max(0.0, min(100.0, float(last[1])))
+                    resets_at = _parse_iso_timestamp(last[2]) if len(last) >= 3 and last[2] else None
+                    prev = out.get(agent, {}).get(win)
+                    if prev is None or rec_ts >= prev[0]:
+                        out.setdefault(agent, {})[win] = (rec_ts, used_pct, resets_at)
+        except Exception:
+            out = {}
+        self._orca_cache.put(path, out)
+        return out
+
+    def sync_live_cli_quotas(self) -> dict[str, bool]:
+        """Opt-in live quota sync via user's installed CLIs (only called when explicitly enabled)."""
+        synced: dict[str, bool] = {}
+        agy_bin = shutil.which("agy")
+        if agy_bin:
+            try:
+                kwargs: dict[str, Any] = {
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": 15,
+                }
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                proc = subprocess.run([agy_bin, "usage", "--json"], **kwargs)
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout)
+                    groups = (
+                        data.get("command", {}).get("data", {}).get("groups", [])
+                        if isinstance(data, dict)
+                        else []
+                    )
+                    now_ts = time.time()
+                    gem_map: dict[str, tuple[float, float, float | None]] = {}
+                    for g in groups:
+                        if not isinstance(g, dict):
+                            continue
+                        for b in g.get("buckets") or []:
+                            if not isinstance(b, dict):
+                                continue
+                            bid = str(b.get("id") or "").lower()
+                            rem = b.get("remaining_fraction")
+                            if rem is None:
+                                continue
+                            used_pct = max(0.0, min(100.0, (1.0 - float(rem)) * 100.0))
+                            rst = _parse_iso_timestamp(b.get("reset_time"))
+                            if bid == "gemini-5h":
+                                gem_map["5h"] = (now_ts, used_pct, rst)
+                            elif bid == "gemini-weekly":
+                                gem_map["7d"] = (now_ts, used_pct, rst)
+                    if gem_map:
+                        self._live_cli_quotas["gemini"] = gem_map
+                        synced["gemini"] = True
+            except Exception:
+                pass
+        return synced
+
+    def _apply_live_cache_overrides(self, summary: AgentSummary, now_ts: float) -> None:
+        """Applies freshest non-expired live quota reading from opt-in CLI sync or local Orca cache."""
+        orca = self._read_orca_quota_cache().get(summary.agent, {})
+        cli = self._live_cli_quotas.get(summary.agent, {})
+
+        for win in ("5h", "7d"):
+            candidates: list[tuple[float, float, float | None]] = []
+            for src in (orca, cli):
+                item = src.get(win)
+                if not item:
+                    continue
+                rec_ts, used_pct, resets_at = item
+                # Skip expired windows (reset already passed) or stale >6h readings
+                if resets_at is not None and resets_at <= now_ts:
+                    continue
+                if rec_ts > 0.0 and (now_ts - rec_ts) > 6 * 3600:
+                    continue
+                candidates.append((rec_ts, used_pct, resets_at))
+
+            if not candidates:
+                continue
+            candidates.sort(key=lambda t: t[0], reverse=True)
+            _rec_ts, used_pct, resets_at = candidates[0]
+            avail = max(0.0, min(100.0, 100.0 - used_pct))
+            if win == "5h":
+                if not summary.limit_5h_is_live:
+                    summary.limit_5h_pct = used_pct
+                    summary.avail_5h_pct = avail
+                    summary.limit_5h_is_live = True
+                    if resets_at:
+                        summary.limit_5h_resets_at = resets_at
+            else:
+                if not summary.limit_7d_is_live:
+                    summary.limit_7d_pct = used_pct
+                    summary.avail_7d_pct = avail
+                    summary.limit_7d_is_live = True
+                    if resets_at:
+                        summary.limit_7d_resets_at = resets_at
 
     def _get_caps(self, agent: str) -> tuple[int, int]:
         cfg = self.custom_limits.get(agent)
@@ -579,7 +745,12 @@ class UsageCollector:
         summary.sessions_count = active_sessions
 
         # Fixed-anchor 5h (hour-snapped) and 7d quota blocks
-        w5_tok, b5_start, b5_end = _compute_fixed_window(all_events, 5 * 3600, now_ts, snap_hour=True)
+        # If local Orca cache recorded a recent 5h reset boundary that just passed, anchor after it
+        orca_c5 = self._read_orca_quota_cache().get("claude", {}).get("5h")
+        events_for_5h = all_events
+        if orca_c5 and orca_c5[2] is not None and (now_ts - 5 * 3600) < orca_c5[2] <= now_ts:
+            events_for_5h = [e for e in all_events if e.timestamp >= orca_c5[2]]
+        w5_tok, b5_start, b5_end = _compute_fixed_window(events_for_5h, 5 * 3600, now_ts, snap_hour=True)
         w7_tok, b7_start, b7_end = _compute_fixed_window(all_events, 7 * 86400, now_ts, snap_hour=True)
         summary.window_5h_tokens = w5_tok
         summary.window_7d_tokens = w7_tok
@@ -644,6 +815,7 @@ class UsageCollector:
 
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
+        self._apply_live_cache_overrides(summary, now_ts)
         self._apply_custom_limits(summary)
         return summary
 
@@ -1074,6 +1246,7 @@ class UsageCollector:
         summary.limit_7d_resets_at = b7_end
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
+        self._apply_live_cache_overrides(summary, now_ts)
         self._apply_custom_limits(summary)
         return summary
 

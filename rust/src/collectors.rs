@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -878,7 +879,221 @@ fn collect_google(
     }
 }
 
-pub fn collect_all(timeframe: Timeframe, caps: &CustomCaps) -> Vec<AgentSummary> {
+#[derive(Clone, Debug)]
+pub struct LiveQuotaReading {
+    pub rec_ts: i64,
+    pub used_pct: f64,
+    pub resets_at: Option<i64>,
+}
+
+pub type LiveQuotaMap = HashMap<String, (Option<LiveQuotaReading>, Option<LiveQuotaReading>)>;
+
+fn find_orca_readings_path(home: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            candidates.push(PathBuf::from(appdata).join("orca").join("orca-usage-readings.json"));
+        }
+        candidates.push(
+            home.join("AppData")
+                .join("Roaming")
+                .join("orca")
+                .join("orca-usage-readings.json"),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(
+            home.join("Library")
+                .join("Application Support")
+                .join("orca")
+                .join("orca-usage-readings.json"),
+        );
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            candidates.push(PathBuf::from(xdg).join("orca").join("orca-usage-readings.json"));
+        }
+        candidates.push(home.join(".config").join("orca").join("orca-usage-readings.json"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn read_orca_quota_cache(home: &Path) -> LiveQuotaMap {
+    let mut out: LiveQuotaMap = HashMap::new();
+    let Some(path) = find_orca_readings_path(home) else {
+        return out;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    let Some(series) = v.get("series").and_then(Value::as_object) else {
+        return out;
+    };
+    for (key, entry) in series {
+        let Some(pts) = entry.get("points").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(last) = pts.last().and_then(Value::as_array) else {
+            continue;
+        };
+        if last.len() < 2 {
+            continue;
+        }
+        let parts: Vec<&str> = key.split('|').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let prov = parts[1].trim().to_lowercase();
+        let bucket = parts[3].trim().to_lowercase();
+        let (agent, is_5h) = match (prov.as_str(), bucket.as_str()) {
+            ("claude", "session") => ("claude", true),
+            ("claude", "weekly") => ("claude", false),
+            ("antigravity", "gemini-5h") => ("gemini", true),
+            ("antigravity", "gemini-weekly") => ("gemini", false),
+            ("codex", "session") => ("codex", true),
+            ("codex", "weekly") => ("codex", false),
+            _ => continue,
+        };
+        let rec_ts = parse_ts(last.first()).unwrap_or(0);
+        let used_pct = last
+            .get(1)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
+        let resets_at = last.get(2).and_then(|x| parse_ts(Some(x)));
+        let rd = LiveQuotaReading {
+            rec_ts,
+            used_pct,
+            resets_at,
+        };
+        let slot = out.entry(agent.to_string()).or_insert((None, None));
+        let target = if is_5h { &mut slot.0 } else { &mut slot.1 };
+        if target.as_ref().map_or(true, |prev| rd.rec_ts >= prev.rec_ts) {
+            *target = Some(rd);
+        }
+    }
+    out
+}
+
+pub fn sync_live_cli_quotas() -> LiveQuotaMap {
+    let mut out: LiveQuotaMap = HashMap::new();
+    let mut cmd = Command::new("agy");
+    cmd.args(["usage", "--json"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if let Ok(output) = cmd.output() {
+        if output.status.success() {
+            if let Ok(text) = String::from_utf8(output.stdout) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(groups) = v
+                        .get("command")
+                        .and_then(|c| c.get("data"))
+                        .and_then(|d| d.get("groups"))
+                        .and_then(Value::as_array)
+                    {
+                        let now_ts = Utc::now().timestamp();
+                        let mut g5 = None;
+                        let mut g7 = None;
+                        for g in groups {
+                            if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
+                                for b in buckets {
+                                    let bid = b
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_lowercase();
+                                    let Some(rem) =
+                                        b.get("remaining_fraction").and_then(Value::as_f64)
+                                    else {
+                                        continue;
+                                    };
+                                    let used_pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+                                    let resets_at = parse_ts(b.get("reset_time"));
+                                    let rd = LiveQuotaReading {
+                                        rec_ts: now_ts,
+                                        used_pct,
+                                        resets_at,
+                                    };
+                                    if bid == "gemini-5h" {
+                                        g5 = Some(rd);
+                                    } else if bid == "gemini-weekly" {
+                                        g7 = Some(rd);
+                                    }
+                                }
+                            }
+                        }
+                        if g5.is_some() || g7.is_some() {
+                            out.insert("gemini".to_string(), (g5, g7));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn apply_live_overrides(
+    summary: &mut AgentSummary,
+    now_ts: i64,
+    orca: &LiveQuotaMap,
+    cli: &LiveQuotaMap,
+) {
+    let pick = |is_5h: bool| -> Option<&LiveQuotaReading> {
+        let mut best: Option<&LiveQuotaReading> = None;
+        for src in [orca, cli] {
+            if let Some((r5, r7)) = src.get(&summary.agent) {
+                let item = if is_5h { r5.as_ref() } else { r7.as_ref() };
+                if let Some(rd) = item {
+                    if rd.resets_at.map_or(false, |r| r <= now_ts) {
+                        continue;
+                    }
+                    if rd.rec_ts > 0 && (now_ts - rd.rec_ts) > 6 * 3600 {
+                        continue;
+                    }
+                    if best.map_or(true, |b| rd.rec_ts > b.rec_ts) {
+                        best = Some(rd);
+                    }
+                }
+            }
+        }
+        best
+    };
+
+    if !summary.limit_5h_is_live {
+        if let Some(rd) = pick(true) {
+            summary.avail_5h_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
+            summary.limit_5h_is_live = true;
+            if rd.resets_at.is_some() {
+                summary.resets_5h_at = rd.resets_at;
+            }
+        }
+    }
+    if !summary.limit_7d_is_live {
+        if let Some(rd) = pick(false) {
+            summary.avail_7d_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
+            summary.limit_7d_is_live = true;
+            if rd.resets_at.is_some() {
+                summary.resets_7d_at = rd.resets_at;
+            }
+        }
+    }
+}
+
+pub fn collect_all(
+    timeframe: Timeframe,
+    caps: &CustomCaps,
+    live_cli: &LiveQuotaMap,
+) -> Vec<AgentSummary> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -887,16 +1102,23 @@ pub fn collect_all(timeframe: Timeframe, caps: &CustomCaps) -> Vec<AgentSummary>
     let cutoff_5h = now - 5 * 3600;
     let cutoff_7d = now - 7 * 86400;
     let cutoff_hist = now - 375 * 86400;
+    let orca = read_orca_quota_cache(&home);
 
     let mut out = Vec::new();
     if home.join(".claude").exists() {
-        out.push(collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps));
+        let mut s = collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
+        apply_live_overrides(&mut s, now, &orca, live_cli);
+        out.push(s);
     }
     if home.join(".codex").exists() {
-        out.push(collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist));
+        let mut s = collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist);
+        apply_live_overrides(&mut s, now, &orca, live_cli);
+        out.push(s);
     }
     if home.join(".gemini").exists() {
-        out.push(collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps));
+        let mut s = collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
+        apply_live_overrides(&mut s, now, &orca, live_cli);
+        out.push(s);
     }
     out
 }
