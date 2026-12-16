@@ -1,0 +1,2490 @@
+"""Lightweight always-on-top desktop Token Meter widget for Claude, Codex, and Google AI Pro CLIs.
+
+Features:
+- Near-real-time 3-second polling (configurable: 2s / 3s / 5s / 10s)
+- Separate 5-hour and Weekly (7d) available-token fuel gauges with reset clock & countdown
+- Per-model subscription breakdown (Opus/Sonnet/Haiku, Astra/Sol/Terra/Luna,
+  Neon/Carbon/Hydrogen/Pro/Flash/Opus/Sonnet)
+- 5 Theme Modes: Single Color, Gradient (directional), 4-Season Set, Animated (looped),
+  and Interactive (hover glow + click pulse)
+- Compact 1-row pill mode, drag-to-move, opacity toggle, always-on-top pin, hover tooltips
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import pathlib
+import queue
+import sys
+import threading
+import tkinter as tk
+from datetime import datetime
+from tkinter import colorchooser
+from typing import Any
+
+from backgrounds import ScenicBackdropCanvas
+from charts import ActivityHeatmapCard, DailyStackedBarCard
+from collectors import (
+    DEFAULT_CUSTOM_LIMITS,
+    TIMEFRAME_LABELS,
+    TIMEFRAMES,
+    AgentSummary,
+    UsageCollector,
+    format_relative_time,
+    format_reset_time_and_eta,
+    format_tokens,
+)
+from icons import draw_provider_logo
+from themes import (
+    ANIMATION_STYLE_LABELS,
+    ANIMATION_STYLES,
+    BACKGROUND_SCENE_LABELS,
+    BACKGROUND_SCENES,
+    COLORBLIND_WARN_AMBER,
+    COLORBLIND_WARN_RED,
+    GRADIENT_DIR_LABELS,
+    GRADIENT_DIRECTIONS,
+    GRADIENT_PRESETS,
+    SEASON_PALETTES,
+    SINGLE_SWATCHES,
+    THEME_MODE_LABELS,
+    THEME_MODES,
+    ThemePalette,
+    blend_hex,
+    default_theme_config,
+    provider_color,
+    resolve_palette,
+    sample_directional_t,
+)
+
+# Enable crisp HiDPI rendering on Windows
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+APP_DIR = pathlib.Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+
+LIVE_DOT_ON = "#22C55E"
+WARN_AMBER = "#F59E0B"
+WARN_RED = "#EF4444"
+
+OPACITY_STEPS = (0.96, 0.88, 0.76)
+REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
+ANIM_TICK_MS = 65
+
+
+def load_config() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "x": None,
+        "y": None,
+        "window_width": 392,
+        "timeframe": "5h",
+        "always_on_top": True,
+        "compact": False,
+        "show_models": True,
+        "show_charts": True,
+        "opacity_idx": 0,
+        "refresh_ms": 3000,
+        "custom_limits": {
+            "claude": dict(DEFAULT_CUSTOM_LIMITS["claude"]),
+            "gemini": dict(DEFAULT_CUSTOM_LIMITS["gemini"]),
+        },
+        "limits_initialized": True,
+        "hidden_providers": [],
+        "theme": default_theme_config(),
+    }
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not data.get("limits_initialized"):
+                    cl = data.get("custom_limits")
+                    if isinstance(cl, dict):
+                        all_zero = all(
+                            int((v or {}).get("5h_tokens") or 0) == 0
+                            and int((v or {}).get("7d_tokens") or 0) == 0
+                            for v in cl.values()
+                            if isinstance(v, dict)
+                        )
+                        if all_zero:
+                            data.pop("custom_limits", None)
+                    data["limits_initialized"] = True
+                if isinstance(data.get("theme"), dict):
+                    merged_theme = default_theme_config()
+                    merged_theme.update(data["theme"])
+                    data["theme"] = merged_theme
+                defaults.update(data)
+    except Exception:
+        pass
+    if defaults["timeframe"] not in TIMEFRAMES:
+        defaults["timeframe"] = "5h"
+    if not isinstance(defaults["opacity_idx"], int) or not (
+        0 <= defaults["opacity_idx"] < len(OPACITY_STEPS)
+    ):
+        defaults["opacity_idx"] = 0
+    if defaults["refresh_ms"] not in REFRESH_OPTIONS_MS:
+        defaults["refresh_ms"] = 3000
+    return defaults
+
+
+def platform_cursor(kind: str) -> str:
+    """Returns a valid Tk cursor name across Windows, macOS, and Linux X11."""
+    if sys.platform == "win32":
+        return {
+            "n": "size_ns",
+            "s": "size_ns",
+            "e": "size_we",
+            "w": "size_we",
+            "nw": "size_nw_se",
+            "se": "size_nw_se",
+            "ne": "size_ne_sw",
+            "sw": "size_ne_sw",
+        }.get(kind, "arrow")
+    return {
+        "n": "sb_v_double_arrow",
+        "s": "sb_v_double_arrow",
+        "e": "sb_h_double_arrow",
+        "w": "sb_h_double_arrow",
+        "nw": "top_left_corner",
+        "ne": "top_right_corner",
+        "sw": "bottom_left_corner",
+        "se": "bottom_right_corner",
+    }.get(kind, "arrow")
+
+
+def get_work_area(root: tk.Tk) -> tuple[int, int, int, int]:
+    """Returns usable desktop work area (left, top, right, bottom) excluding Windows taskbar."""
+    if sys.platform == "win32":
+        try:
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+            rect = RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+                return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+    return (0, 0, root.winfo_screenwidth(), root.winfo_screenheight() - 48)
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    try:
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+class HoverTooltip:
+    """Lightweight dark tooltip that appears on hover above/below a widget."""
+
+    def __init__(self, widget: tk.Widget, text: str, delay_ms: int = 280) -> None:
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self._after_id: str | None = None
+        self._tip_win: tk.Toplevel | None = None
+
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+
+    def _on_enter(self, _event: tk.Event[Any]) -> None:
+        self._cancel()
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _on_leave(self, _event: tk.Event[Any]) -> None:
+        self._cancel()
+        self._hide()
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        if self._tip_win is not None or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx()
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.attributes("-topmost", True)
+            tw.configure(bg="#334155")
+
+            lbl = tk.Label(
+                tw,
+                text=self.text,
+                bg="#1E2534",
+                fg="#F1F5F9",
+                font=("Segoe UI", 8),
+                padx=8,
+                pady=4,
+                justify="left",
+            )
+            lbl.pack(padx=1, pady=1)
+
+            tw.update_idletasks()
+            sw = tw.winfo_screenwidth()
+            sh = tw.winfo_screenheight()
+            tw_w = tw.winfo_reqwidth()
+            tw_h = tw.winfo_reqheight()
+            if x + tw_w > sw - 8:
+                x = max(8, sw - tw_w - 8)
+            if y + tw_h > sh - 8:
+                y = max(8, self.widget.winfo_rooty() - tw_h - 6)
+            tw.geometry(f"+{x}+{y}")
+            self._tip_win = tw
+        except Exception:
+            self._hide()
+
+    def _hide(self) -> None:
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
+
+
+def attach_tooltip(widget: tk.Widget, text: str) -> HoverTooltip:
+    return HoverTooltip(widget, text)
+
+
+class WindowBarRow(tk.Frame):
+    """Single horizontal limit/usage meter row (e.g., 5h or Weekly)."""
+
+    def __init__(
+        self,
+        master: tk.Widget,
+        label: str,
+        accent: str,
+        palette: ThemePalette,
+    ) -> None:
+        super().__init__(master, bg=palette.bg_card)
+        self.accent = accent
+        self._palette = palette
+        self._ratio = 0.0
+        self._warn_color: str | None = None
+        self._row_bg = palette.bg_card
+        self._grad_y = 0.5
+
+        self.grid_columnconfigure(1, weight=1)
+
+        self.tag_lbl = tk.Label(
+            self,
+            text=label,
+            width=3,
+            anchor="w",
+            bg=palette.bg_card,
+            fg=palette.text_muted,
+            font=("Segoe UI Semibold", 8),
+        )
+        self.tag_lbl.grid(row=0, column=0, sticky="w")
+
+        self.canvas = tk.Canvas(
+            self,
+            width=60,
+            height=5,
+            bg=palette.bg_bar_track,
+            highlightthickness=0,
+        )
+        self.canvas.grid(row=0, column=1, sticky="ew", padx=(4, 8), pady=3)
+        self.canvas.bind("<Configure>", self._redraw)
+
+        self.val_lbl = tk.Label(
+            self,
+            text="0",
+            anchor="e",
+            bg=palette.bg_card,
+            fg=palette.text_secondary,
+            font=("Consolas", 8),
+        )
+        self.val_lbl.grid(row=0, column=2, sticky="e")
+
+    def apply_theme(
+        self, palette: ThemePalette, row_bg: str, grad_y: float = 0.5, accent_override: str | None = None
+    ) -> None:
+        self._palette = palette
+        if accent_override:
+            self.accent = accent_override
+        self._row_bg = row_bg
+        self._grad_y = grad_y
+        self.config(bg=row_bg)
+        self.tag_lbl.config(bg=row_bg, fg=palette.text_muted)
+        self.canvas.config(bg=palette.bg_bar_track)
+        if self._warn_color:
+            self.val_lbl.config(bg=row_bg, fg=self._warn_color)
+        else:
+            self.val_lbl.config(bg=row_bg, fg=palette.text_primary)
+        self._redraw()
+
+    def _redraw(self, _event: tk.Event[Any] | None = None) -> None:
+        w = max(1, self.canvas.winfo_width())
+        fill_w = int(w * self._ratio)
+        if self._ratio > 0 and fill_w < 3:
+            fill_w = 3
+        self.canvas.delete("all")
+        if fill_w <= 0:
+            return
+
+        if self._warn_color:
+            self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self._warn_color, outline="")
+            return
+
+        if self._palette.use_gradient:
+            steps = min(20, max(4, fill_w // 8))
+            seg_w = fill_w / steps
+            for i in range(steps):
+                x0 = int(i * seg_w)
+                x1 = int((i + 1) * seg_w) + 1
+                nx = (i + 0.5) / steps
+                t = sample_directional_t(self._palette.gradient_dir, nx, self._grad_y)
+                c = blend_hex(self._palette.accent, self._palette.accent2, t)
+                self.canvas.create_rectangle(x0, 0, min(fill_w, x1), 5, fill=c, outline="")
+        else:
+            self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self.accent, outline="")
+
+    def update_bar(
+        self,
+        tokens: int,
+        share_denominator: int,
+        avail_pct: float | None,
+        is_live: bool,
+    ) -> None:
+        tok_str = format_tokens(tokens)
+        warn_red = COLORBLIND_WARN_RED if self._palette.colorblind else WARN_RED
+        warn_amber = COLORBLIND_WARN_AMBER if self._palette.colorblind else WARN_AMBER
+        if avail_pct is not None:
+            avail = max(0.0, min(100.0, float(avail_pct)))
+            self._ratio = avail / 100.0
+            if avail <= 10.0:
+                self._warn_color = warn_red
+                alert_prefix = "! "
+            elif avail <= 25.0:
+                self._warn_color = warn_amber
+                alert_prefix = ""
+            else:
+                self._warn_color = None
+                alert_prefix = ""
+
+            prefix = "" if is_live else "~"
+            self.val_lbl.config(
+                text=f"{alert_prefix}{prefix}{avail:.0f}% left ({tok_str})",
+                fg=self._warn_color if self._warn_color else self._palette.text_primary,
+                font=("Consolas", 8, "bold") if avail <= 10.0 else ("Consolas", 8),
+            )
+        else:
+            self._ratio = (tokens / share_denominator) if share_denominator > 0 else 0.0
+            self._ratio = max(0.0, min(1.0, self._ratio))
+            self._warn_color = None
+            self.val_lbl.config(text=tok_str, fg=self._palette.text_secondary, font=("Consolas", 8))
+
+        self._redraw()
+
+
+class AgentCard(tk.Frame):
+    """Displays one agent's logo, tier, selected-window total, 5h/Wk bars, model chips, and reset footer."""
+
+    def __init__(
+        self,
+        master: tk.Widget,
+        display_name: str,
+        accent: str,
+        palette: ThemePalette,
+        card_index: int = 0,
+        tier: str = "",
+        logo_kind: str = "",
+        agent_key: str = "",
+        on_interact: Any = None,
+    ) -> None:
+        super().__init__(
+            master,
+            bg=palette.bg_card,
+            highlightthickness=1,
+            highlightbackground=palette.card_border,
+            padx=10,
+            pady=7,
+        )
+        self.agent_key = agent_key
+        self.base_accent = accent
+        self.accent = provider_color(agent_key, accent, palette.colorblind)
+        self.logo_kind = logo_kind
+        self.card_index = card_index
+        self._palette = palette
+        self._on_interact = on_interact
+        self._hovered = False
+        self._pulse_level = 0.0
+        self._pulse_job: str | None = None
+        self._last_model_usage: dict[str, int] = {}
+        self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
+
+        # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
+        self.top_row = tk.Frame(self, bg=palette.bg_card)
+        self.top_row.pack(fill="x")
+
+        self.logo_canvas = tk.Canvas(
+            self.top_row, width=16, height=16, bg=palette.bg_card, highlightthickness=0
+        )
+        draw_provider_logo(self.logo_canvas, logo_kind, accent, palette.bg_card)
+        self.logo_canvas.pack(side="left", padx=(0, 6), pady=1)
+
+        self.name_lbl = tk.Label(
+            self.top_row,
+            text=display_name,
+            bg=palette.bg_card,
+            fg=palette.text_primary,
+            font=("Segoe UI Semibold", 10),
+        )
+        self.name_lbl.pack(side="left")
+
+        self.tier_lbl = tk.Label(
+            self.top_row,
+            text=tier,
+            bg=palette.bg_pill,
+            fg=accent,
+            font=("Segoe UI Semibold", 7),
+            padx=5,
+            pady=1,
+        )
+        if tier:
+            self.tier_lbl.pack(side="left", padx=(5, 0))
+
+        self.activity_lbl = tk.Label(
+            self.top_row,
+            text="",
+            bg=palette.bg_card,
+            fg=palette.text_muted,
+            font=("Segoe UI", 8),
+        )
+        self.activity_lbl.pack(side="left", padx=(6, 0))
+
+        self.total_lbl = tk.Label(
+            self.top_row,
+            text="0",
+            bg=palette.bg_card,
+            fg=palette.text_primary,
+            font=("Consolas", 11, "bold"),
+        )
+        self.total_lbl.pack(side="right")
+
+        # Row 2 & 3: Separate 5h and Weekly (7d) bars
+        self.bar_5h = WindowBarRow(self, "5h", accent, palette)
+        self.bar_5h.pack(fill="x", pady=(4, 1))
+
+        self.bar_7d = WindowBarRow(self, "Wk", accent, palette)
+        self.bar_7d.pack(fill="x", pady=(1, 3))
+
+        # Row 4: Per-model subscription breakdown chips
+        self.models_frame = tk.Frame(self, bg=palette.bg_card)
+        self.models_frame.pack(fill="x", pady=(2, 0))
+
+        # Row 5: Reset time & countdown footer below the model dashboard
+        self.reset_row = tk.Frame(self, bg=palette.bg_card)
+        self.reset_row.pack(fill="x", pady=(4, 0))
+
+        self.reset_5h_lbl = tk.Label(
+            self.reset_row,
+            text="5h ↻ —",
+            bg=palette.bg_card,
+            fg=palette.text_muted,
+            font=("Segoe UI", 7),
+        )
+        self.reset_5h_lbl.pack(side="left")
+        attach_tooltip(self.reset_5h_lbl, "Next 5-hour window reset time and remaining duration")
+
+        self.reset_7d_lbl = tk.Label(
+            self.reset_row,
+            text="Wk ↻ —",
+            bg=palette.bg_card,
+            fg=palette.text_muted,
+            font=("Segoe UI", 7),
+        )
+        self.reset_7d_lbl.pack(side="right")
+        attach_tooltip(self.reset_7d_lbl, "Next weekly (7-day) window reset time and remaining duration")
+
+        self._bind_interactive_tree(self)
+
+    def _bind_interactive_tree(self, widget: tk.Widget) -> None:
+        widget.bind("<Enter>", self._on_hover_enter, add="+")
+        widget.bind("<Leave>", self._on_hover_leave, add="+")
+        widget.bind("<Button-1>", self._on_click, add="+")
+        for child in widget.winfo_children():
+            self._bind_interactive_tree(child)
+
+    def _on_hover_enter(self, _event: tk.Event[Any]) -> None:
+        if not self._palette.interactive:
+            return
+        if not self._hovered:
+            self._hovered = True
+            self._refresh_surface()
+            if self._on_interact:
+                self._on_interact(self.accent)
+
+    def _on_hover_leave(self, _event: tk.Event[Any]) -> None:
+        if not self._palette.interactive or not self._hovered:
+            return
+        try:
+            px, py = self.winfo_pointerxy()
+            rx, ry = self.winfo_rootx(), self.winfo_rooty()
+            if rx <= px <= rx + self.winfo_width() and ry <= py <= ry + self.winfo_height():
+                return
+        except Exception:
+            pass
+        self._hovered = False
+        self._refresh_surface()
+
+    def _on_click(self, _event: tk.Event[Any]) -> None:
+        if not self._palette.interactive:
+            return
+        self._pulse_level = 1.0
+        self._refresh_surface()
+        if self._on_interact:
+            self._on_interact(self.accent)
+        self._step_pulse()
+
+    def _step_pulse(self) -> None:
+        if self._pulse_job is not None:
+            try:
+                self.after_cancel(self._pulse_job)
+            except Exception:
+                pass
+            self._pulse_job = None
+        if self._pulse_level <= 0.02:
+            self._pulse_level = 0.0
+            self._refresh_surface()
+            return
+        self._pulse_level *= 0.72
+        self._refresh_surface()
+        self._pulse_job = self.after(45, self._step_pulse)
+
+    def _compute_card_colors(self) -> tuple[str, str]:
+        p = self._palette
+        ny = (self.card_index + 0.5) / 3.0
+        if p.use_gradient:
+            t = sample_directional_t(p.gradient_dir, 0.5, ny)
+            tint = blend_hex(p.accent, p.accent2, t)
+            base_bg = blend_hex("#121721", tint, 0.14)
+            base_border = blend_hex("#222A3B", tint, 0.48)
+        else:
+            base_bg = p.bg_card
+            base_border = p.card_border
+
+        if p.interactive:
+            glow_color = self.accent
+            if self._pulse_level > 0:
+                bg = blend_hex(base_bg, glow_color, 0.22 * self._pulse_level + (0.08 if self._hovered else 0.0))
+                border = blend_hex(base_border, glow_color, min(1.0, 0.55 + 0.45 * self._pulse_level))
+                return bg, border
+            if self._hovered:
+                return blend_hex(base_bg, glow_color, 0.11), glow_color
+        return base_bg, base_border
+
+    def _refresh_surface(self) -> None:
+        p = self._palette
+        bg, border = self._compute_card_colors()
+        ny = (self.card_index + 0.5) / 3.0
+
+        self.config(bg=bg, highlightbackground=border)
+        self.top_row.config(bg=bg)
+        draw_provider_logo(self.logo_canvas, self.logo_kind, self.accent, bg)
+        self.name_lbl.config(bg=bg, fg=p.text_primary)
+        self.tier_lbl.config(bg=p.bg_pill, fg=self.accent)
+        self.activity_lbl.config(bg=bg, fg=p.text_muted)
+        self.total_lbl.config(bg=bg, fg=p.text_primary)
+        self.models_frame.config(bg=bg)
+        self.reset_row.config(bg=bg)
+        self.reset_5h_lbl.config(bg=bg, fg=p.text_muted)
+        self.reset_7d_lbl.config(bg=bg, fg=p.text_muted)
+
+        self.bar_5h.apply_theme(p, bg, grad_y=max(0.0, ny - 0.08), accent_override=self.accent)
+        self.bar_7d.apply_theme(p, bg, grad_y=min(1.0, ny + 0.08), accent_override=self.accent)
+        self._style_model_chips()
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.accent = provider_color(self.agent_key, self.base_accent, palette.colorblind)
+        if not palette.interactive:
+            self._hovered = False
+            self._pulse_level = 0.0
+        self._refresh_surface()
+
+    def set_models_visible(self, visible: bool) -> None:
+        if visible:
+            if not self.models_frame.winfo_ismapped():
+                self.models_frame.pack(fill="x", pady=(2, 0), before=self.reset_row)
+        else:
+            if self.models_frame.winfo_ismapped():
+                self.models_frame.pack_forget()
+
+    def _style_model_chips(self) -> None:
+        p = self._palette
+        max_tok = max(self._last_model_usage.values(), default=0)
+        for model_name, (chip, mlbl, vlbl) in self._model_chips.items():
+            tok = self._last_model_usage.get(model_name, 0)
+            active = tok > 0 and max_tok > 0
+            if active:
+                ratio = tok / float(max_tok)
+                alpha = 0.14 + 0.30 * ratio
+                if p.interactive and self._hovered:
+                    alpha = min(0.54, alpha + 0.10)
+                bg = blend_hex(p.bg_card, self.accent, alpha)
+                border = blend_hex(p.bg_card, self.accent, 0.35 + 0.55 * ratio)
+                chip.config(bg=bg, highlightthickness=1, highlightbackground=border)
+                mlbl.config(
+                    bg=bg,
+                    fg=p.text_primary if ratio >= 0.5 else p.text_secondary,
+                    font=("Segoe UI Semibold", 8) if ratio >= 0.99 else ("Segoe UI", 8),
+                )
+                vlbl.config(
+                    text=format_tokens(tok),
+                    bg=bg,
+                    fg=p.text_primary,
+                )
+            else:
+                bg = p.bg_chip_dim
+                chip.config(bg=bg, highlightthickness=0)
+                mlbl.config(bg=bg, fg=p.text_dim, font=("Segoe UI", 8))
+                vlbl.config(text=format_tokens(tok), bg=bg, fg=p.text_dim)
+
+    def _render_model_chips(self, model_usage: dict[str, int]) -> None:
+        self._last_model_usage = dict(model_usage)
+        keys = tuple(k for k, v in model_usage.items() if k != "Other" or v > 0)
+        if tuple(self._model_chips.keys()) != keys:
+            for child in self.models_frame.winfo_children():
+                child.destroy()
+            self._model_chips.clear()
+
+            cols = 3
+            for c in range(cols):
+                self.models_frame.grid_columnconfigure(c, weight=1, uniform="mchip")
+
+            for idx, model_name in enumerate(keys):
+                r, c = divmod(idx, cols)
+                chip = tk.Frame(
+                    self.models_frame,
+                    bg=self._palette.bg_chip_dim,
+                    padx=5,
+                    pady=2,
+                )
+                chip.grid(row=r, column=c, sticky="ew", padx=2, pady=2)
+                mlbl = tk.Label(
+                    chip,
+                    text=model_name,
+                    bg=self._palette.bg_chip_dim,
+                    fg=self._palette.text_dim,
+                    font=("Segoe UI", 8),
+                )
+                mlbl.pack(side="left")
+                vlbl = tk.Label(
+                    chip,
+                    text="0",
+                    bg=self._palette.bg_chip_dim,
+                    fg=self._palette.text_dim,
+                    font=("Consolas", 8, "bold"),
+                )
+                vlbl.pack(side="right")
+                self._bind_interactive_tree(chip)
+                self._model_chips[model_name] = (chip, mlbl, vlbl)
+
+        self._style_model_chips()
+
+    def update_data(
+        self,
+        summary: AgentSummary,
+        total_5h_all: int,
+        total_7d_all: int,
+    ) -> None:
+        self.name_lbl.config(text=summary.display_name)
+        if summary.tier:
+            self.tier_lbl.config(text=summary.tier)
+            if not self.tier_lbl.winfo_ismapped():
+                self.tier_lbl.pack(side="left", padx=(5, 0), after=self.name_lbl)
+        else:
+            if self.tier_lbl.winfo_ismapped():
+                self.tier_lbl.pack_forget()
+        self.total_lbl.config(text=format_tokens(summary.total_tokens))
+        self.activity_lbl.config(text=format_relative_time(summary.last_activity))
+
+        self.bar_5h.update_bar(
+            tokens=summary.window_5h_tokens,
+            share_denominator=total_5h_all,
+            avail_pct=summary.avail_5h_pct,
+            is_live=summary.limit_5h_is_live,
+        )
+        self.bar_7d.update_bar(
+            tokens=summary.window_7d_tokens,
+            share_denominator=total_7d_all,
+            avail_pct=summary.avail_7d_pct,
+            is_live=summary.limit_7d_is_live,
+        )
+        self._render_model_chips(summary.model_usage)
+
+        r5 = format_reset_time_and_eta(summary.limit_5h_resets_at, include_date=False)
+        r7 = format_reset_time_and_eta(summary.limit_7d_resets_at, include_date=True)
+        self.reset_5h_lbl.config(text=f"5h ↻ {r5}")
+        self.reset_7d_lbl.config(text=f"Wk ↻ {r7}")
+
+
+class TokenMeterApp:
+    """Frameless floating desktop widget for CLI token usage."""
+
+    def __init__(self) -> None:
+        self.cfg = load_config()
+        self.theme_cfg: dict[str, Any] = self.cfg.get("theme") or default_theme_config()
+        self._anim_phase = 0.0
+        self._anim_job: str | None = None
+        self._bg_time = 0.0
+        self._bg_job: str | None = None
+        self._gauge_target_load = 0.25
+        self._gauge_display_load = 0.25
+        self._eye_dx = 0.0
+        self._eye_dy = 0.0
+        self._eye_blink = 0.0  # 0.0=open, 1.0=closed
+        self._eye_blink_dir = 0
+        self._eye_tick_count = 0
+        self._theme_win: tk.Toplevel | None = None
+        self._budgets_win: tk.Toplevel | None = None
+        self._picking_color: bool = False
+        self.palette = resolve_palette(self.theme_cfg, self._anim_phase)
+
+        self.collector = UsageCollector(custom_limits=self.cfg.get("custom_limits"))
+        self.timeframe: str = self.cfg["timeframe"]
+        self.always_on_top: bool = bool(self.cfg["always_on_top"])
+        self.compact: bool = bool(self.cfg["compact"])
+        self.show_models: bool = bool(self.cfg["show_models"])
+        self.show_charts: bool = bool(self.cfg.get("show_charts", True))
+        self.opacity_idx: int = int(self.cfg["opacity_idx"])
+        self.refresh_ms: int = int(self.cfg["refresh_ms"])
+        self.hidden_providers: set[str] = set(self.cfg.get("hidden_providers") or [])
+        self._provider_vars: dict[str, tk.BooleanVar] = {}
+        self.window_width: int = max(340, min(760, int(self.cfg.get("window_width") or 396)))
+        self._custom_height: int | None = None
+        self._resize_dir: str = ""
+        self._resize_start_x = 0
+        self._resize_start_y = 0
+        self._resize_start_win_x = 0
+        self._resize_start_win_y = 0
+        self._resize_start_w = self.window_width
+        self._resize_start_h = 0
+
+        self._summaries: list[AgentSummary] = []
+        self._is_fetching = False
+        self._refresh_job: str | None = None
+        self._result_queue: queue.Queue[
+            tuple[str, list[AgentSummary] | None, str | None]
+        ] = queue.Queue()
+        self._drag_x = 0
+        self._drag_y = 0
+
+        self.root = tk.Tk()
+        self.root.title("Token Meter")
+        self.root.overrideredirect(True)
+        self.root.configure(bg=self.palette.border)
+        try:
+            self.root.attributes("-topmost", self.always_on_top)
+        except tk.TclError:
+            pass
+        try:
+            self.root.attributes("-alpha", OPACITY_STEPS[self.opacity_idx])
+        except tk.TclError:
+            pass
+
+        # Outer 1px border frame
+        self.outer = tk.Frame(self.root, bg=self.palette.bg_root)
+        self.outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # Top 3px accent / directional gradient ribbon
+        self.top_strip = tk.Canvas(
+            self.outer,
+            height=3,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+        )
+        self.top_strip.pack(fill="x")
+        self.top_strip.bind("<Configure>", lambda _e: self._draw_top_strip())
+
+        # Scenic animated backdrop banner (shown when Theme Mode == "backgrounds")
+        self.scenic_banner = ScenicBackdropCanvas(self.outer, height=42)
+        self._bind_drag(self.scenic_banner)
+
+        self.container = tk.Frame(self.outer, bg=self.palette.bg_root, padx=11, pady=8)
+        self.container.pack(fill="both", expand=True)
+
+        self._build_header()
+        self._build_compact_bar()
+        self._build_expanded_body()
+        self._build_context_menu()
+        self._build_edge_resizers()
+
+        self._apply_theme(self.palette)
+        self._apply_mode()
+        self._position_window()
+
+        self.root.bind("<Button-3>", self._show_context_menu)
+        if sys.platform == "darwin":
+            self.root.bind("<Button-2>", self._show_context_menu)
+        self.root.bind("<Escape>", lambda _e: self._toggle_compact())
+        self.root.bind_all("<MouseWheel>", self._on_global_mousewheel)
+        # Linux X11 scroll wheel events
+        self.root.bind_all("<Button-4>", lambda e: self._scroll_vertical(-2, e))
+        self.root.bind_all("<Button-5>", lambda e: self._scroll_vertical(2, e))
+
+        self.trigger_refresh()
+        self.root.after(100, self._poll_queue)
+        self._arm_refresh_timer()
+        self._sync_animation_loop()
+        self.root.after(70, self._tick_eye_and_gauge)
+
+    def _bind_drag(self, widget: tk.Widget) -> None:
+        widget.bind("<Button-1>", self._start_drag)
+        widget.bind("<B1-Motion>", self._on_drag)
+        widget.bind("<ButtonRelease-1>", self._end_drag)
+
+    def _start_drag(self, event: tk.Event[Any]) -> None:
+        self._drag_x = event.x_root - self.root.winfo_x()
+        self._drag_y = event.y_root - self.root.winfo_y()
+
+    def _on_drag(self, event: tk.Event[Any]) -> None:
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        self.root.geometry(f"+{x}+{y}")
+
+    def _end_drag(self, _event: tk.Event[Any]) -> None:
+        self.cfg["x"] = self.root.winfo_x()
+        self.cfg["y"] = self.root.winfo_y()
+        save_config(self.cfg)
+
+    def _position_window(self) -> None:
+        self.root.update_idletasks()
+        wl, wt, wr, wb = get_work_area(self.root)
+        w = max(340, self.root.winfo_width() or self.window_width)
+        h = max(200, self.root.winfo_height() or self.root.winfo_reqheight())
+
+        x = self.cfg.get("x")
+        y = self.cfg.get("y")
+        if x is None or y is None:
+            x = max(wl + 16, wr - w - 20)
+            y = max(wt + 16, wb - h - 16)
+        else:
+            x = max(wl - w + 60, min(int(x), wr - 60))
+            y = max(wt, min(int(y), wb - h - 8))
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _make_icon_btn(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command: Any,
+        hover_fg: str | None = None,
+        tooltip: str = "",
+        small: bool = False,
+    ) -> tk.Label:
+        lbl = tk.Label(
+            parent,
+            text=text,
+            bg=self.palette.bg_root,
+            fg=self.palette.text_secondary,
+            font=("Segoe UI Semibold", 7) if small else ("Segoe UI", 9, "bold"),
+            padx=4,
+            pady=1,
+            cursor="hand2",
+        )
+        lbl.bind("<Button-1>", lambda _e: command())
+        lbl.bind(
+            "<Enter>",
+            lambda _e: lbl.config(
+                bg=self.palette.bg_pill,
+                fg=hover_fg or self.palette.text_primary,
+            ),
+            add="+",
+        )
+        lbl.bind(
+            "<Leave>",
+            lambda _e: lbl.config(bg=self.palette.bg_root, fg=self.palette.text_secondary),
+            add="+",
+        )
+        if tooltip:
+            attach_tooltip(lbl, tooltip)
+        return lbl
+
+    def _draw_gauge_icon(self) -> None:
+        """Draws a responsive speedometer/fuel-gauge dial whose needle reflects live peak 5h usage."""
+        p = self.palette
+        load = max(0.0, min(1.0, self._gauge_display_load))
+        self.gauge_icon.config(bg=p.bg_root)
+        self.gauge_icon.delete("all")
+
+        # Dial track (180° semicircle)
+        self.gauge_icon.create_arc(
+            2, 2, 16, 16, start=0, extent=180, style="arc", outline=p.bg_bar_track, width=2
+        )
+        # Active filled arc from left (180°) clockwise by load*180°
+        if load >= 0.90:
+            arc_col = COLORBLIND_WARN_RED if p.colorblind else WARN_RED
+        elif load >= 0.75:
+            arc_col = COLORBLIND_WARN_AMBER if p.colorblind else WARN_AMBER
+        else:
+            arc_col = p.accent
+
+        sweep = max(4.0, load * 180.0)
+        start_deg = 180.0 - sweep
+        self.gauge_icon.create_arc(
+            2, 2, 16, 16, start=start_deg, extent=sweep, style="arc", outline=arc_col, width=2
+        )
+
+        # Needle angle: 180° (left = 0% used) -> 0° (right = 100% used)
+        ang_rad = math.radians(180.0 - load * 180.0)
+        cx, cy = 9.0, 11.0
+        nx = cx + math.cos(ang_rad) * 6.2
+        ny = cy - math.sin(ang_rad) * 6.2
+        self.gauge_icon.create_line(cx, cy, nx, ny, fill=p.text_primary, width=1.6, capstyle="round")
+        self.gauge_icon.create_oval(7.6, 9.6, 10.4, 12.4, fill=arc_col, outline="")
+
+    def _draw_eye_o(self) -> None:
+        """Draws the moving & blinking eye replacing the 'O' in TOKEN METER."""
+        p = self.palette
+        c = self.eye_canvas
+        c.config(bg=p.bg_root)
+        c.delete("all")
+
+        cx, cy = 6.5, 6.5
+        rx, ry = 5.4, max(0.7, 4.4 * (1.0 - self._eye_blink))
+
+        if self._eye_blink >= 0.88:
+            # Closed eyelid line
+            c.create_line(cx - rx, cy, cx + rx, cy, fill=p.text_secondary, width=1.4, capstyle="round")
+            return
+
+        # Sclera (white of the eye)
+        c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry, fill="#E2E8F0", outline=p.text_muted, width=0.8)
+        # Moving iris & pupil
+        ix = cx + self._eye_dx * 2.1
+        iy = cy + self._eye_dy * min(1.5, ry * 0.45)
+        ir = min(2.4, ry * 0.85)
+        pr = min(1.2, ir * 0.55)
+        c.create_oval(ix - ir, iy - ir, ix + ir, iy + ir, fill=p.accent, outline="")
+        c.create_oval(ix - pr, iy - pr, ix + pr, iy + pr, fill="#0B1018", outline="")
+        # Specular glint
+        if ry > 2.2:
+            c.create_oval(ix - 1.1, iy - 1.2, ix - 0.1, iy - 0.2, fill="#FFFFFF", outline="")
+
+    def _tick_eye_and_gauge(self) -> None:
+        """Lightweight 70ms tick for smooth eye movement/blinking and responsive gauge easing."""
+        self._eye_tick_count += 1
+        dirty_eye = False
+
+        # Smoothly ease gauge needle toward live usage target
+        diff = self._gauge_target_load - self._gauge_display_load
+        if abs(diff) > 0.004:
+            self._gauge_display_load += diff * 0.18
+            self._draw_gauge_icon()
+
+        # Pointer tracking for the eye
+        try:
+            px, py = self.root.winfo_pointerxy()
+            ex = self.eye_canvas.winfo_rootx() + 6.5
+            ey = self.eye_canvas.winfo_rooty() + 6.5
+            dx = px - ex
+            dy = py - ey
+            dist = math.hypot(dx, dy)
+            if dist < 420.0 and dist > 2.0:
+                tx = max(-1.0, min(1.0, dx / 120.0))
+                ty = max(-1.0, min(1.0, dy / 120.0))
+            else:
+                # Gentle idle glance
+                tx = math.sin(self._eye_tick_count * 0.05) * 0.7
+                ty = math.cos(self._eye_tick_count * 0.03) * 0.35
+            if abs(tx - self._eye_dx) > 0.03 or abs(ty - self._eye_dy) > 0.03:
+                self._eye_dx += (tx - self._eye_dx) * 0.25
+                self._eye_dy += (ty - self._eye_dy) * 0.25
+                dirty_eye = True
+        except Exception:
+            pass
+
+        # Natural periodic blink (~every 4.2s)
+        if self._eye_blink_dir == 0 and self._eye_tick_count % 60 == 0:
+            self._eye_blink_dir = 1
+        if self._eye_blink_dir == 1:
+            self._eye_blink = min(1.0, self._eye_blink + 0.45)
+            dirty_eye = True
+            if self._eye_blink >= 1.0:
+                self._eye_blink_dir = -1
+        elif self._eye_blink_dir == -1:
+            self._eye_blink = max(0.0, self._eye_blink - 0.35)
+            dirty_eye = True
+            if self._eye_blink <= 0.0:
+                self._eye_blink_dir = 0
+
+        if dirty_eye:
+            self._draw_eye_o()
+
+        self.root.after(70, self._tick_eye_and_gauge)
+
+    def _draw_top_strip(self, override_color: str | None = None) -> None:
+        w = max(1, self.top_strip.winfo_width())
+        self.top_strip.delete("all")
+        p = self.palette
+        if override_color:
+            self.top_strip.create_rectangle(0, 0, w, 3, fill=override_color, outline="")
+            return
+        if p.use_gradient:
+            steps = min(36, max(8, w // 10))
+            seg_w = w / steps
+            for i in range(steps):
+                x0 = int(i * seg_w)
+                x1 = int((i + 1) * seg_w) + 1
+                nx = (i + 0.5) / steps
+                t = sample_directional_t(p.gradient_dir, nx, 0.0)
+                c = blend_hex(p.accent, p.accent2, t)
+                self.top_strip.create_rectangle(x0, 0, x1, 3, fill=c, outline="")
+        else:
+            self.top_strip.create_rectangle(0, 0, w, 3, fill=p.accent, outline="")
+
+    def _build_header(self) -> None:
+        self.header = tk.Frame(self.container, bg=self.palette.bg_root)
+        self.header.pack(fill="x")
+        self._bind_drag(self.header)
+
+        self.gauge_icon = tk.Canvas(
+            self.header,
+            width=18,
+            height=15,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            cursor="fleur",
+        )
+        self.gauge_icon.pack(side="left", padx=(0, 5), pady=(1, 0))
+        self._bind_drag(self.gauge_icon)
+        self._gauge_tip = attach_tooltip(self.gauge_icon, "Live usage meter · Drag to move")
+
+        # Title with animated blinking & moving eye as the 'O' in TOKEN METER
+        self.title_wrap = tk.Frame(self.header, bg=self.palette.bg_root, cursor="fleur")
+        self.title_wrap.pack(side="left")
+        self._bind_drag(self.title_wrap)
+
+        self.title_t_lbl = tk.Label(
+            self.title_wrap,
+            text="T",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_primary,
+            font=("Segoe UI Semibold", 9),
+            padx=0,
+            cursor="fleur",
+        )
+        self.title_t_lbl.pack(side="left")
+        self._bind_drag(self.title_t_lbl)
+
+        self.eye_canvas = tk.Canvas(
+            self.title_wrap,
+            width=13,
+            height=13,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            cursor="fleur",
+        )
+        self.eye_canvas.pack(side="left", padx=(0, 0), pady=(1, 0))
+        self._bind_drag(self.eye_canvas)
+
+        self.title_lbl = tk.Label(
+            self.title_wrap,
+            text="KEN METER",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_primary,
+            font=("Segoe UI Semibold", 9),
+            padx=0,
+            cursor="fleur",
+        )
+        self.title_lbl.pack(side="left")
+        self._bind_drag(self.title_lbl)
+        attach_tooltip(self.title_lbl, "Drag to reposition widget · Right-click for menu")
+
+        self.live_lbl = tk.Label(
+            self.header,
+            text=f"● {self.refresh_ms // 1000}s",
+            bg=self.palette.bg_root,
+            fg=LIVE_DOT_ON,
+            font=("Segoe UI Semibold", 7),
+            padx=5,
+            cursor="hand2",
+        )
+        self.live_lbl.bind("<Button-1>", lambda _e: self._cycle_refresh_rate())
+        self.live_lbl.pack(side="left")
+        attach_tooltip(self.live_lbl, "Auto-refresh interval (click to cycle: 2s / 3s / 5s / 10s)")
+
+        self.ctrl_frame = tk.Frame(self.header, bg=self.palette.bg_root)
+        self.ctrl_frame.pack(side="right")
+
+        self.filter_btn = self._make_icon_btn(
+            self.ctrl_frame,
+            "AI▾",
+            self._show_provider_filter_menu,
+            tooltip="Show / hide individual AI provider dashboards",
+            small=True,
+        )
+        self.filter_btn.pack(side="left")
+
+        self.theme_btn = self._make_icon_btn(
+            self.ctrl_frame,
+            "THM▾",
+            self._open_theme_dialog,
+            tooltip="Themes dropdown (Single, Gradient, Seasons, Animated, Interactive)",
+            small=True,
+        )
+        self.theme_btn.pack(side="left")
+
+        self.cap_btn = self._make_icon_btn(
+            self.ctrl_frame,
+            "CAP▾",
+            self._open_budgets_dialog,
+            tooltip="Set 5h & Weekly token budgets for % available",
+            small=True,
+        )
+        self.cap_btn.pack(side="left")
+
+        self.models_btn = tk.Label(
+            self.ctrl_frame,
+            text="MOD",
+            bg=self.palette.bg_root,
+            fg=self.palette.accent if self.show_models else self.palette.text_muted,
+            font=("Segoe UI Semibold", 7),
+            padx=4,
+            pady=1,
+            cursor="hand2",
+        )
+        self.models_btn.bind("<Button-1>", lambda _e: self._toggle_models())
+        self.models_btn.pack(side="left")
+        attach_tooltip(self.models_btn, "Show or hide per-model breakdown")
+
+        self.viz_btn = tk.Label(
+            self.ctrl_frame,
+            text="VIZ",
+            bg=self.palette.bg_root,
+            fg=self.palette.accent if self.show_charts else self.palette.text_muted,
+            font=("Segoe UI Semibold", 7),
+            padx=4,
+            pady=1,
+            cursor="hand2",
+        )
+        self.viz_btn.bind("<Button-1>", lambda _e: self._toggle_charts())
+        self.viz_btn.pack(side="left")
+        attach_tooltip(self.viz_btn, "Show or hide daily stacked bar chart & 3-month heatmap")
+
+        self.refresh_btn = self._make_icon_btn(
+            self.ctrl_frame, "↻", self.trigger_refresh, tooltip="Refresh usage now"
+        )
+        self.refresh_btn.pack(side="left")
+
+        self.opacity_btn = self._make_icon_btn(
+            self.ctrl_frame, "◐", self._cycle_opacity, tooltip="Cycle window opacity (96% / 88% / 76%)"
+        )
+        self.opacity_btn.pack(side="left")
+
+        self.pin_btn = tk.Label(
+            self.ctrl_frame,
+            text="PIN",
+            bg=self.palette.bg_root,
+            fg=self.palette.accent if self.always_on_top else self.palette.text_muted,
+            font=("Segoe UI Semibold", 7),
+            padx=4,
+            pady=1,
+            cursor="hand2",
+        )
+        self.pin_btn.bind("<Button-1>", lambda _e: self._toggle_pin())
+        self.pin_btn.pack(side="left")
+        attach_tooltip(self.pin_btn, "Toggle always-on-top pinning")
+
+        self.compact_btn = self._make_icon_btn(
+            self.ctrl_frame,
+            "▸" if self.compact else "▾",
+            self._toggle_compact,
+            tooltip="Toggle compact 1-row pill mode (Esc)",
+        )
+        self.compact_btn.pack(side="left")
+
+        self.close_btn = self._make_icon_btn(
+            self.ctrl_frame,
+            "×",
+            self._quit,
+            hover_fg="#F87171",
+            tooltip="Close Token Meter",
+        )
+        self.close_btn.pack(side="left")
+
+    def _build_compact_bar(self) -> None:
+        self.compact_frame = tk.Frame(self.container, bg=self.palette.bg_root, pady=4)
+        self._bind_drag(self.compact_frame)
+
+        self.compact_pills_container = tk.Frame(self.compact_frame, bg=self.palette.bg_root)
+        self.compact_pills_container.pack(side="left", fill="x", expand=True)
+        self._bind_drag(self.compact_pills_container)
+
+        self.compact_pills: dict[str, tuple[tk.Frame, tk.Label, tk.Label, str]] = {}
+        self.compact_labels: dict[str, tk.Label] = {}
+
+        self.compact_tf_lbl = tk.Label(
+            self.compact_frame,
+            text=TIMEFRAME_LABELS[self.timeframe],
+            bg=self.palette.bg_pill,
+            fg=self.palette.text_secondary,
+            font=("Segoe UI", 8),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self.compact_tf_lbl.bind("<Button-1>", lambda _e: self._cycle_timeframe())
+        self.compact_tf_lbl.pack(side="right")
+        attach_tooltip(self.compact_tf_lbl, "Click to cycle timeframe (5h / Today / 7d / 30d / All)")
+
+    def _build_expanded_body(self) -> None:
+        self.expanded_frame = tk.Frame(self.container, bg=self.palette.bg_root)
+
+        self.tf_row = tk.Frame(self.expanded_frame, bg=self.palette.bg_root)
+        self.tf_row.pack(fill="x", pady=(7, 7))
+
+        tf_tips = {
+            "5h": "Rolling last 5 hours token usage",
+            "today": "Token usage since local midnight today",
+            "7d": "Rolling last 7 days (weekly) token usage",
+            "30d": "Rolling last 30 days token usage",
+            "all": "All-time recorded local CLI token usage",
+        }
+        self.tf_buttons: dict[str, tk.Label] = {}
+        last_idx = len(TIMEFRAMES) - 1
+        for idx, tf in enumerate(TIMEFRAMES):
+            self.tf_row.grid_columnconfigure(idx, weight=1, uniform="tf")
+            pad_x = (0, 2) if idx == 0 else ((2, 0) if idx == last_idx else 2)
+            btn = tk.Label(
+                self.tf_row,
+                text=TIMEFRAME_LABELS[tf],
+                bg=self.palette.bg_pill_active if tf == self.timeframe else self.palette.bg_pill,
+                fg=self.palette.text_primary if tf == self.timeframe else self.palette.text_secondary,
+                font=("Segoe UI Semibold", 8),
+                padx=6,
+                pady=3,
+                cursor="hand2",
+            )
+            btn.bind("<Button-1>", lambda _e, t=tf: self._set_timeframe(t))
+            btn.grid(row=0, column=idx, sticky="ew", padx=pad_x)
+            attach_tooltip(btn, tf_tips[tf])
+            self.tf_buttons[tf] = btn
+
+        # Scrollable middle viewport (cards + charts) so header & footer never clip
+        self.scroll_canvas = tk.Canvas(
+            self.expanded_frame,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.scroll_canvas.pack(fill="both", expand=True)
+
+        self.scroll_inner = tk.Frame(self.scroll_canvas, bg=self.palette.bg_root)
+        self._scroll_win_id = self.scroll_canvas.create_window(
+            (0, 0), window=self.scroll_inner, anchor="nw"
+        )
+        self.scroll_inner.bind("<Configure>", self._on_scroll_inner_configure)
+        self.scroll_canvas.bind("<Configure>", self._on_scroll_canvas_configure)
+
+        self.cards_container = tk.Frame(self.scroll_inner, bg=self.palette.bg_root)
+        self.cards_container.pack(fill="x")
+        self.cards: dict[str, AgentCard] = {}
+
+        self.empty_lbl = tk.Label(
+            self.cards_container,
+            text="No providers visible · Click AI▾ to enable",
+            bg=self.palette.bg_card,
+            fg=self.palette.text_muted,
+            font=("Segoe UI", 8),
+            pady=14,
+        )
+
+        # Analytics section: Daily stacked bar / area chart + GitHub-style activity heatmap
+        self.charts_container = tk.Frame(self.scroll_inner, bg=self.palette.bg_root)
+        self.daily_chart = DailyStackedBarCard(self.charts_container, self.palette)
+        self.daily_chart.pack(fill="x", pady=(0, 6))
+        self.heatmap_card = ActivityHeatmapCard(self.charts_container, self.palette)
+        self.heatmap_card.pack(fill="x", pady=(0, 6))
+        if self.show_charts:
+            self.charts_container.pack(fill="x")
+
+        self.footer = tk.Frame(self.expanded_frame, bg=self.palette.bg_root)
+        self.footer.pack(fill="x", pady=(4, 0))
+        self._bind_drag(self.footer)
+
+        self.grand_total_lbl = tk.Label(
+            self.footer,
+            text="Total: 0",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_primary,
+            font=("Segoe UI Semibold", 9),
+        )
+        self.grand_total_lbl.pack(side="left")
+
+        # Bottom-right dynamic resize grip (always visible in pinned footer!)
+        self.resize_grip = tk.Canvas(
+            self.footer,
+            width=12,
+            height=12,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            cursor=platform_cursor("se"),
+        )
+        self.resize_grip.pack(side="right")
+        self.resize_grip.bind("<Button-1>", lambda e: self._start_edge_resize(e, "se"))
+        self.resize_grip.bind("<B1-Motion>", self._on_edge_resize)
+        self.resize_grip.bind("<ButtonRelease-1>", self._end_edge_resize)
+        self.resize_grip.bind("<Double-Button-1>", self._reset_size)
+        attach_tooltip(self.resize_grip, "Drag any edge/corner to resize · Double-click to auto-fit")
+
+        self.status_lbl = tk.Label(
+            self.footer,
+            text="Loading…",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_muted,
+            font=("Segoe UI", 8),
+        )
+        self.status_lbl.pack(side="right", padx=(0, 6))
+
+    def _build_context_menu(self) -> None:
+        self.menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg="#171C26",
+            fg="#F1F5F9",
+            activebackground="#2C364A",
+            activeforeground="#F1F5F9",
+            bd=0,
+        )
+        for tf in TIMEFRAMES:
+            self.menu.add_command(
+                label=f"Window: {TIMEFRAME_LABELS[tf]}",
+                command=lambda t=tf: self._set_timeframe(t),
+            )
+        self.menu.add_separator()
+        for ms in REFRESH_OPTIONS_MS:
+            self.menu.add_command(
+                label=f"Refresh every {ms // 1000}s",
+                command=lambda m=ms: self._set_refresh_rate(m),
+            )
+        self.menu.add_separator()
+        self.menu.add_command(label="Themes…", command=self._open_theme_dialog)
+        self.menu.add_command(
+            label="Toggle Colorblind-Safe Palette",
+            command=lambda: self._update_theme_cfg(
+                colorblind=not bool(self.theme_cfg.get("colorblind", False))
+            ),
+        )
+        self.menu.add_command(label="Set Token Budgets…", command=self._open_budgets_dialog)
+        self.menu.add_command(label="Toggle Model Breakdown", command=self._toggle_models)
+        self.menu.add_command(label="Toggle Daily Chart & Heatmap", command=self._toggle_charts)
+        self.menu.add_command(label="Toggle Compact Mode", command=self._toggle_compact)
+        self.menu.add_command(label="Toggle Always on Top", command=self._toggle_pin)
+        self.menu.add_command(label="Cycle Opacity", command=self._cycle_opacity)
+        self.menu.add_command(label="Refresh Now", command=self.trigger_refresh)
+        self.menu.add_separator()
+        self.menu.add_command(label="Quit", command=self._quit)
+
+    def _on_card_interact(self, accent_color: str) -> None:
+        if self.palette.interactive:
+            self.root.configure(bg=accent_color)
+            self._draw_top_strip(override_color=accent_color)
+
+    def _on_scroll_inner_configure(self, _event: tk.Event[Any] | None = None) -> None:
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+
+    def _on_scroll_canvas_configure(self, event: tk.Event[Any]) -> None:
+        self.scroll_canvas.itemconfig(self._scroll_win_id, width=event.width)
+
+    def _scroll_vertical(self, units: int, event: tk.Event[Any]) -> None:
+        if self.compact:
+            return
+        if (event.state & 0x1) and event.widget is self.heatmap_card.canvas:
+            if self.heatmap_card.hbar.winfo_ismapped():
+                self.heatmap_card.canvas.xview_scroll(units, "units")
+            return
+        bbox = self.scroll_canvas.bbox("all")
+        if not bbox:
+            return
+        if (bbox[3] - bbox[1]) > self.scroll_canvas.winfo_height() + 2:
+            self.scroll_canvas.yview_scroll(units, "units")
+
+    def _on_global_mousewheel(self, event: tk.Event[Any]) -> None:
+        delta = -1 if event.delta > 0 else 1
+        self._scroll_vertical(delta * 2, event)
+
+    def _build_edge_resizers(self) -> None:
+        """Creates thin resize handles on all 4 sides and all 4 corners."""
+        self._edge_handles: list[tk.Frame] = []
+        edge_specs = [
+            ("n", platform_cursor("n"), {"relx": 0.0, "rely": 0.0, "relwidth": 1.0, "height": 4}),
+            ("s", platform_cursor("s"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "relwidth": 1.0, "height": 4}),
+            ("w", platform_cursor("w"), {"relx": 0.0, "rely": 0.0, "relheight": 1.0, "width": 4}),
+            ("e", platform_cursor("e"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "relheight": 1.0, "width": 4}),
+            ("nw", platform_cursor("nw"), {"relx": 0.0, "rely": 0.0, "width": 9, "height": 9}),
+            ("ne", platform_cursor("ne"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "width": 9, "height": 9}),
+            ("sw", platform_cursor("sw"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "width": 9, "height": 9}),
+            ("se", platform_cursor("se"), {"relx": 1.0, "rely": 1.0, "anchor": "se", "width": 9, "height": 9}),
+        ]
+        for direction, cursor, place_kw in edge_specs:
+            h = tk.Frame(self.root, bg=self.palette.border, cursor=cursor)
+            h.place(**place_kw)
+            h.bind("<Button-1>", lambda e, d=direction: self._start_edge_resize(e, d))
+            h.bind("<B1-Motion>", self._on_edge_resize)
+            h.bind("<ButtonRelease-1>", self._end_edge_resize)
+            h.bind("<Double-Button-1>", self._reset_size)
+            self._edge_handles.append(h)
+
+    def _draw_resize_grip(self) -> None:
+        p = self.palette
+        self.resize_grip.config(bg=p.bg_root)
+        self.resize_grip.delete("all")
+        self.resize_grip.create_line(3, 11, 11, 3, fill=p.text_dim, width=1)
+        self.resize_grip.create_line(7, 11, 11, 7, fill=p.text_muted, width=1)
+        self.resize_grip.create_line(10, 11, 11, 10, fill=p.accent, width=1)
+
+    def _start_edge_resize(self, event: tk.Event[Any], direction: str) -> None:
+        self._resize_dir = direction
+        self._resize_start_x = event.x_root
+        self._resize_start_y = event.y_root
+        self._resize_start_win_x = self.root.winfo_x()
+        self._resize_start_win_y = self.root.winfo_y()
+        self._resize_start_w = max(340, self.root.winfo_width())
+        self._resize_start_h = max(200, self.root.winfo_height())
+
+    def _on_edge_resize(self, event: tk.Event[Any]) -> None:
+        d = self._resize_dir
+        if not d:
+            return
+        dx = event.x_root - self._resize_start_x
+        dy = event.y_root - self._resize_start_y
+        wl, wt, wr, wb = get_work_area(self.root)
+        max_h = max(300, wb - wt - 12)
+
+        x = self._resize_start_win_x
+        y = self._resize_start_win_y
+        w = self._resize_start_w
+        h = self._resize_start_h
+
+        if "e" in d:
+            w = max(340, min(780, self._resize_start_w + dx))
+        if "w" in d:
+            new_w = max(340, min(780, self._resize_start_w - dx))
+            x = self._resize_start_win_x + (self._resize_start_w - new_w)
+            w = new_w
+        if "s" in d:
+            h = max(240, min(max_h, self._resize_start_h + dy))
+        if "n" in d:
+            new_h = max(240, min(max_h, self._resize_start_h - dy))
+            y = max(wt, self._resize_start_win_y + (self._resize_start_h - new_h))
+            h = new_h
+
+        self.window_width = w
+        self._custom_height = h
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _end_edge_resize(self, _event: tk.Event[Any]) -> None:
+        self._resize_dir = ""
+        self.cfg["x"] = self.root.winfo_x()
+        self.cfg["y"] = self.root.winfo_y()
+        self.cfg["window_width"] = self.window_width
+        save_config(self.cfg)
+
+    def _reset_size(self, _event: tk.Event[Any] | None = None) -> None:
+        self._custom_height = None
+        self.window_width = 396
+        self.cfg["window_width"] = self.window_width
+        save_config(self.cfg)
+        self._fit_window()
+
+    def _apply_theme(self, palette: ThemePalette) -> None:
+        self.palette = palette
+        self.root.configure(bg=palette.border)
+        self.outer.config(bg=palette.bg_root)
+        self.top_strip.config(bg=palette.bg_root)
+        self.container.config(bg=palette.bg_root)
+        self.header.config(bg=palette.bg_root)
+        self.title_wrap.config(bg=palette.bg_root)
+        self.title_t_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
+        self.title_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
+        self.live_lbl.config(bg=palette.bg_root)
+        self.ctrl_frame.config(bg=palette.bg_root)
+
+        for btn in (
+            self.filter_btn,
+            self.theme_btn,
+            self.cap_btn,
+            self.refresh_btn,
+            self.opacity_btn,
+            self.compact_btn,
+            self.close_btn,
+        ):
+            btn.config(bg=palette.bg_root, fg=palette.text_secondary)
+
+        self.models_btn.config(
+            bg=palette.bg_root,
+            fg=palette.accent if self.show_models else palette.text_muted,
+        )
+        self.viz_btn.config(
+            bg=palette.bg_root,
+            fg=palette.accent if self.show_charts else palette.text_muted,
+        )
+        self.pin_btn.config(
+            bg=palette.bg_root,
+            fg=palette.accent if self.always_on_top else palette.text_muted,
+        )
+
+        self.compact_frame.config(bg=palette.bg_root)
+        self.compact_pills_container.config(bg=palette.bg_root)
+        for agent_k, (pill, dot, lbl, base_col) in self.compact_pills.items():
+            pill.config(bg=palette.bg_card)
+            dot.config(bg=palette.bg_card, fg=provider_color(agent_k, base_col, palette.colorblind))
+            lbl.config(bg=palette.bg_card, fg=palette.text_primary)
+        self.compact_tf_lbl.config(bg=palette.bg_pill, fg=palette.text_secondary)
+
+        self.expanded_frame.config(bg=palette.bg_root)
+        self.scroll_canvas.config(bg=palette.bg_root)
+        self.scroll_inner.config(bg=palette.bg_root)
+        self.cards_container.config(bg=palette.bg_root)
+        self.empty_lbl.config(bg=palette.bg_card, fg=palette.text_muted)
+        for h in self._edge_handles:
+            h.config(bg=palette.border)
+        self.tf_row.config(bg=palette.bg_root)
+        for key, btn in self.tf_buttons.items():
+            active = key == self.timeframe
+            btn.config(
+                bg=palette.bg_pill_active if active else palette.bg_pill,
+                fg=palette.text_primary if active else palette.text_secondary,
+            )
+
+        for card in self.cards.values():
+            card.apply_theme(palette)
+
+        self.charts_container.config(bg=palette.bg_root)
+        self.daily_chart.apply_theme(palette)
+        self.heatmap_card.apply_theme(palette)
+
+        self.footer.config(bg=palette.bg_root)
+        self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
+        self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
+
+        self._draw_gauge_icon()
+        self._draw_eye_o()
+        self._draw_top_strip()
+        self._draw_resize_grip()
+
+        # Show/hide scenic backdrop banner for Backgrounds mode
+        if palette.mode == "backgrounds":
+            self.scenic_banner.set_scene(palette.bg_scene or "galactic")
+            if not self.scenic_banner.winfo_ismapped():
+                self.scenic_banner.pack(fill="x", before=self.container)
+                self._fit_window()
+        else:
+            if self.scenic_banner.winfo_ismapped():
+                self.scenic_banner.pack_forget()
+                self._fit_window()
+
+    def _update_theme_cfg(self, **updates: Any) -> None:
+        self.theme_cfg.update(updates)
+        self.cfg["theme"] = self.theme_cfg
+        save_config(self.cfg)
+        self._apply_theme(resolve_palette(self.theme_cfg, self._anim_phase))
+        self._sync_animation_loop()
+
+    def _sync_animation_loop(self) -> None:
+        if self._anim_job is not None:
+            try:
+                self.root.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+        if self._bg_job is not None:
+            try:
+                self.root.after_cancel(self._bg_job)
+            except Exception:
+                pass
+            self._bg_job = None
+        mode = self.theme_cfg.get("mode")
+        if mode == "animated":
+            self._anim_job = self.root.after(ANIM_TICK_MS, self._tick_animation)
+        elif mode == "backgrounds":
+            self._bg_job = self.root.after(55, self._tick_background_scene)
+
+    def _tick_background_scene(self) -> None:
+        self._bg_job = None
+        if self.theme_cfg.get("mode") != "backgrounds":
+            return
+        self._bg_time += 0.055
+        self.scenic_banner.render(self._bg_time)
+        if self.theme_cfg.get("bg_scene") == "day_night" and int(self._bg_time * 10) % 4 == 0:
+            self._anim_phase = (self._bg_time * 0.055) % 1.0
+            self._apply_theme(resolve_palette(self.theme_cfg, self._anim_phase))
+        self._bg_job = self.root.after(55, self._tick_background_scene)
+
+    def _tick_animation(self) -> None:
+        self._anim_job = None
+        if self.theme_cfg.get("mode") != "animated":
+            return
+        self._anim_phase = (self._anim_phase + 0.012) % 1.0
+        self._apply_theme(resolve_palette(self.theme_cfg, self._anim_phase))
+        self._anim_job = self.root.after(ANIM_TICK_MS, self._tick_animation)
+
+    def _close_dropdowns(self) -> None:
+        for attr in ("_theme_win", "_budgets_win"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.winfo_exists():
+                        w.destroy()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _anchor_dropdown(self, win: tk.Toplevel, anchor_widget: tk.Widget) -> None:
+        """Positions a frameless dropdown cleanly right below `anchor_widget`, clamped inside work area."""
+        win.update_idletasks()
+        wl, wt, wr, wb = get_work_area(self.root)
+        dw = win.winfo_reqwidth()
+        dh = win.winfo_reqheight()
+        # Align right edge of dropdown with right edge of main widget for clean flush look
+        win_right = self.root.winfo_rootx() + self.root.winfo_width()
+        x = min(wr - dw - 4, max(wl + 4, win_right - dw))
+        y = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 6
+        if y + dh > wb - 4:
+            y = max(wt + 4, anchor_widget.winfo_rooty() - dh - 6)
+        win.geometry(f"+{x}+{y}")
+
+    def _open_theme_dialog(self) -> None:
+        if self._theme_win is not None and self._theme_win.winfo_exists():
+            self._close_dropdowns()
+            return
+        self._close_dropdowns()
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.configure(bg=self.palette.border)
+        win.attributes("-topmost", True)
+        self._theme_win = win
+
+        body = tk.Frame(win, bg="#11151E")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        hdr = tk.Frame(body, bg="#11151E")
+        hdr.pack(fill="x", padx=12, pady=(8, 4))
+        tk.Label(
+            hdr,
+            text="THEME STUDIO",
+            bg="#11151E",
+            fg="#F1F5F9",
+            font=("Segoe UI Semibold", 9),
+        ).pack(side="left")
+        close_x = tk.Label(
+            hdr,
+            text="×",
+            bg="#11151E",
+            fg="#94A3B8",
+            font=("Segoe UI", 10, "bold"),
+            padx=4,
+            cursor="hand2",
+        )
+        close_x.bind("<Button-1>", lambda _e: self._close_dropdowns())
+        close_x.pack(side="right")
+
+        # 5 Mode selector row
+        mode_row = tk.Frame(body, bg="#11151E")
+        mode_row.pack(fill="x", padx=12, pady=(0, 6))
+
+        options_container = tk.Frame(body, bg="#161C28", padx=10, pady=8)
+        options_container.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        mode_btns: dict[str, tk.Button] = {}
+
+        def _render_mode_options() -> None:
+            cur_mode = self.theme_cfg.get("mode", "single")
+            for m, b in mode_btns.items():
+                active = m == cur_mode
+                b.config(
+                    bg="#2C3850" if active else "#1B2230",
+                    fg="#F8FAFC" if active else "#94A3B8",
+                )
+
+            for child in options_container.winfo_children():
+                child.destroy()
+
+            if cur_mode == "single":
+                tk.Label(
+                    options_container,
+                    text="Pick a single accent color:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 6))
+                sw_row = tk.Frame(options_container, bg="#161C28")
+                sw_row.pack(fill="x", pady=(0, 8))
+                for name, hex_c in SINGLE_SWATCHES:
+                    tk.Button(
+                        sw_row,
+                        text=name,
+                        bg=hex_c,
+                        fg="#0B1018",
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=6,
+                        pady=3,
+                        cursor="hand2",
+                        command=lambda c=hex_c: self._update_theme_cfg(mode="single", single_color=c),
+                    ).pack(side="left", padx=2)
+
+                def _pick_single() -> None:
+                    self._picking_color = True
+                    try:
+                        _, hx = colorchooser.askcolor(
+                            color=self.theme_cfg.get("single_color", "#38BDF8"),
+                            parent=win,
+                            title="Choose Single Theme Color",
+                        )
+                    finally:
+                        self._picking_color = False
+                    if hx:
+                        self._update_theme_cfg(mode="single", single_color=hx)
+
+                tk.Button(
+                    options_container,
+                    text="Pick Custom Color…",
+                    bg="#253046",
+                    fg="#F1F5F9",
+                    relief="flat",
+                    padx=10,
+                    pady=4,
+                    cursor="hand2",
+                    command=_pick_single,
+                ).pack(anchor="w")
+
+            elif cur_mode == "gradient":
+                tk.Label(
+                    options_container,
+                    text="Direction pattern:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 4))
+                dir_row = tk.Frame(options_container, bg="#161C28")
+                dir_row.pack(fill="x", pady=(0, 8))
+                cur_dir = self.theme_cfg.get("gradient_dir", "horizontal")
+                for d in GRADIENT_DIRECTIONS:
+                    tk.Button(
+                        dir_row,
+                        text=GRADIENT_DIR_LABELS[d],
+                        bg="#2C3850" if d == cur_dir else "#1F2737",
+                        fg="#F8FAFC" if d == cur_dir else "#94A3B8",
+                        font=("Segoe UI", 8),
+                        relief="flat",
+                        padx=5,
+                        pady=3,
+                        cursor="hand2",
+                        command=lambda gd=d: (
+                            self._update_theme_cfg(mode="gradient", gradient_dir=gd),
+                            _render_mode_options(),
+                        ),
+                    ).pack(side="left", padx=2)
+
+                tk.Label(
+                    options_container,
+                    text="Presets or custom start / end colors:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 4))
+                pr_row = tk.Frame(options_container, bg="#161C28")
+                pr_row.pack(fill="x", pady=(0, 6))
+                for pname, (c1, c2) in GRADIENT_PRESETS.items():
+                    tk.Button(
+                        pr_row,
+                        text=pname,
+                        bg=c1,
+                        fg="#0B1018",
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=8,
+                        pady=3,
+                        cursor="hand2",
+                        command=lambda a=c1, b=c2: self._update_theme_cfg(
+                            mode="gradient", gradient_start=a, gradient_end=b
+                        ),
+                    ).pack(side="left", padx=2)
+
+                pick_row = tk.Frame(options_container, bg="#161C28")
+                pick_row.pack(fill="x")
+
+                def _pick_grad(key: str) -> None:
+                    self._picking_color = True
+                    try:
+                        _, hx = colorchooser.askcolor(
+                            color=self.theme_cfg.get(key, "#38BDF8"),
+                            parent=win,
+                            title="Choose Gradient Color",
+                        )
+                    finally:
+                        self._picking_color = False
+                    if hx:
+                        self._update_theme_cfg(mode="gradient", **{key: hx})
+
+                tk.Button(
+                    pick_row,
+                    text="Start Color…",
+                    bg="#253046",
+                    fg="#F1F5F9",
+                    relief="flat",
+                    padx=8,
+                    pady=3,
+                    cursor="hand2",
+                    command=lambda: _pick_grad("gradient_start"),
+                ).pack(side="left", padx=(0, 6))
+                tk.Button(
+                    pick_row,
+                    text="End Color…",
+                    bg="#253046",
+                    fg="#F1F5F9",
+                    relief="flat",
+                    padx=8,
+                    pady=3,
+                    cursor="hand2",
+                    command=lambda: _pick_grad("gradient_end"),
+                ).pack(side="left")
+
+            elif cur_mode == "seasons":
+                tk.Label(
+                    options_container,
+                    text="4-Season default theme set:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 6))
+                s_row = tk.Frame(options_container, bg="#161C28")
+                s_row.pack(fill="x")
+                cur_s = self.theme_cfg.get("season", "spring")
+                for skey in ("spring", "summer", "fall", "winter"):
+                    sp = SEASON_PALETTES[skey]
+                    tk.Button(
+                        s_row,
+                        text=sp["label"],
+                        bg=sp["accent"] if skey == cur_s else sp["bg_pill"],
+                        fg="#0B1018" if skey == cur_s else sp["text_primary"],
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=10,
+                        pady=5,
+                        cursor="hand2",
+                        command=lambda s=skey: (
+                            self._update_theme_cfg(mode="seasons", season=s),
+                            _render_mode_options(),
+                        ),
+                    ).pack(side="left", padx=3)
+
+            elif cur_mode == "animated":
+                tk.Label(
+                    options_container,
+                    text="Looped animated theme style:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 6))
+                a_row = tk.Frame(options_container, bg="#161C28")
+                a_row.pack(fill="x")
+                cur_a = self.theme_cfg.get("anim_style", "aurora")
+                for akey in ANIMATION_STYLES:
+                    tk.Button(
+                        a_row,
+                        text=ANIMATION_STYLE_LABELS[akey],
+                        bg="#2C3850" if akey == cur_a else "#1F2737",
+                        fg="#F8FAFC" if akey == cur_a else "#94A3B8",
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=8,
+                        pady=5,
+                        cursor="hand2",
+                        command=lambda a=akey: (
+                            self._update_theme_cfg(mode="animated", anim_style=a),
+                            _render_mode_options(),
+                        ),
+                    ).pack(side="left", padx=3)
+
+            elif cur_mode == "interactive":
+                tk.Label(
+                    options_container,
+                    text="Hover over any card to illuminate · Click to pulse.",
+                    bg="#161C28",
+                    fg="#CBD5E1",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 6))
+                sw_row = tk.Frame(options_container, bg="#161C28")
+                sw_row.pack(fill="x")
+                for name, hex_c in SINGLE_SWATCHES:
+                    tk.Button(
+                        sw_row,
+                        text=name,
+                        bg=hex_c,
+                        fg="#0B1018",
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=6,
+                        pady=3,
+                        cursor="hand2",
+                        command=lambda c=hex_c: self._update_theme_cfg(
+                            mode="interactive", interactive_accent=c
+                        ),
+                    ).pack(side="left", padx=2)
+
+            elif cur_mode == "backgrounds":
+                tk.Label(
+                    options_container,
+                    text="Animated scenic background:",
+                    bg="#161C28",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                ).pack(anchor="w", pady=(0, 6))
+                bg_row = tk.Frame(options_container, bg="#161C28")
+                bg_row.pack(fill="x")
+                cur_bg = self.theme_cfg.get("bg_scene", "galactic")
+                for skey in BACKGROUND_SCENES:
+                    tk.Button(
+                        bg_row,
+                        text=BACKGROUND_SCENE_LABELS[skey],
+                        bg="#2C3850" if skey == cur_bg else "#1F2737",
+                        fg="#F8FAFC" if skey == cur_bg else "#94A3B8",
+                        font=("Segoe UI Semibold", 8),
+                        relief="flat",
+                        padx=7,
+                        pady=4,
+                        cursor="hand2",
+                        command=lambda sc=skey: (
+                            self._update_theme_cfg(mode="backgrounds", bg_scene=sc),
+                            _render_mode_options(),
+                        ),
+                    ).pack(side="left", padx=2)
+
+            self._anchor_dropdown(win, self.theme_btn)
+
+        for m in THEME_MODES:
+            b = tk.Button(
+                mode_row,
+                text=THEME_MODE_LABELS[m],
+                font=("Segoe UI Semibold", 8),
+                relief="flat",
+                padx=7,
+                pady=3,
+                cursor="hand2",
+                command=lambda mode_key=m: (
+                    self._update_theme_cfg(mode=mode_key),
+                    _render_mode_options(),
+                ),
+            )
+            b.pack(side="left", padx=2)
+            mode_btns[m] = b
+
+        cb_bar = tk.Frame(body, bg="#161C28", padx=10, pady=6)
+        cb_bar.pack(fill="x", padx=12, pady=(0, 10))
+        cb_var = tk.BooleanVar(value=bool(self.theme_cfg.get("colorblind", False)))
+
+        def _toggle_cb() -> None:
+            self._update_theme_cfg(colorblind=bool(cb_var.get()))
+
+        tk.Checkbutton(
+            cb_bar,
+            text="Colorblind-Safe Palette (Okabe-Ito)",
+            variable=cb_var,
+            command=_toggle_cb,
+            bg="#161C28",
+            fg="#E2E8F0",
+            selectcolor="#11151E",
+            activebackground="#161C28",
+            activeforeground="#F8FAFC",
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(anchor="w")
+
+        _render_mode_options()
+        win.bind("<Escape>", lambda _e: self._close_dropdowns())
+        win.bind(
+            "<FocusOut>",
+            lambda _e: win.after(
+                140,
+                lambda: self._close_dropdowns()
+                if (not self._picking_color and self._theme_win is win and win.focus_get() is None)
+                else None,
+            ),
+        )
+        win.focus_force()
+
+    def _show_context_menu(self, event: tk.Event[Any]) -> None:
+        try:
+            self.menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def _fit_window(self) -> None:
+        self.root.update_idletasks()
+        wl, wt, wr, wb = get_work_area(self.root)
+        work_h = max(320, wb - wt - 16)
+        if self.compact:
+            w = 350
+            h = self.root.winfo_reqheight()
+        else:
+            w = self.window_width
+            # Measure actual header + tf_row + scroll_inner + footer height
+            chrome_h = (
+                self.top_strip.winfo_reqheight()
+                + self.header.winfo_reqheight()
+                + self.tf_row.winfo_reqheight()
+                + self.footer.winfo_reqheight()
+                + 42
+            )
+            inner_h = self.scroll_inner.winfo_reqheight()
+            natural_h = chrome_h + inner_h
+            if self._custom_height is not None:
+                h = min(work_h, self._custom_height)
+            else:
+                h = min(work_h, natural_h)
+
+        x = self.root.winfo_x()
+        y = self.root.winfo_y()
+        # Keep widget strictly above the Windows taskbar
+        if y + h > wb - 8:
+            y = max(wt + 4, wb - h - 8)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+
+    def _apply_mode(self) -> None:
+        if self.compact:
+            self.expanded_frame.pack_forget()
+            self.compact_frame.pack(fill="x")
+            self.compact_btn.config(text="▸")
+        else:
+            self.compact_frame.pack_forget()
+            self.expanded_frame.pack(fill="both", expand=True)
+            self.compact_btn.config(text="▾")
+            for card in self.cards.values():
+                card.set_models_visible(self.show_models)
+        self._fit_window()
+
+    def _set_timeframe(self, tf: str) -> None:
+        if tf not in TIMEFRAMES:
+            return
+        self.timeframe = tf
+        self.cfg["timeframe"] = tf
+        save_config(self.cfg)
+        for key, btn in self.tf_buttons.items():
+            active = key == tf
+            btn.config(
+                bg=self.palette.bg_pill_active if active else self.palette.bg_pill,
+                fg=self.palette.text_primary if active else self.palette.text_secondary,
+            )
+        self.compact_tf_lbl.config(text=TIMEFRAME_LABELS[tf])
+        self.trigger_refresh()
+
+    def _cycle_timeframe(self) -> None:
+        idx = (TIMEFRAMES.index(self.timeframe) + 1) % len(TIMEFRAMES)
+        self._set_timeframe(TIMEFRAMES[idx])
+
+    def _set_refresh_rate(self, ms: int) -> None:
+        self.refresh_ms = ms
+        self.cfg["refresh_ms"] = ms
+        save_config(self.cfg)
+        self.live_lbl.config(text=f"● {ms // 1000}s")
+        self._arm_refresh_timer()
+
+    def _cycle_refresh_rate(self) -> None:
+        idx = (REFRESH_OPTIONS_MS.index(self.refresh_ms) + 1) % len(REFRESH_OPTIONS_MS)
+        self._set_refresh_rate(REFRESH_OPTIONS_MS[idx])
+
+    def _toggle_models(self) -> None:
+        self.show_models = not self.show_models
+        self.cfg["show_models"] = self.show_models
+        save_config(self.cfg)
+        self.models_btn.config(
+            fg=self.palette.accent if self.show_models else self.palette.text_muted
+        )
+        if not self.compact:
+            for card in self.cards.values():
+                card.set_models_visible(self.show_models)
+            self._fit_window()
+
+    def _toggle_charts(self) -> None:
+        self.show_charts = not self.show_charts
+        self.cfg["show_charts"] = self.show_charts
+        save_config(self.cfg)
+        self.viz_btn.config(
+            fg=self.palette.accent if self.show_charts else self.palette.text_muted
+        )
+        if not self.compact:
+            if self.show_charts:
+                if not self.charts_container.winfo_ismapped():
+                    self.charts_container.pack(fill="x")
+            else:
+                if self.charts_container.winfo_ismapped():
+                    self.charts_container.pack_forget()
+            self._fit_window()
+
+    def _open_budgets_dialog(self) -> None:
+        if self._budgets_win is not None and self._budgets_win.winfo_exists():
+            self._close_dropdowns()
+            return
+        self._close_dropdowns()
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.configure(bg=self.palette.border)
+        win.attributes("-topmost", True)
+        self._budgets_win = win
+
+        body = tk.Frame(win, bg=self.palette.bg_root)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        tk.Label(
+            body,
+            text="5h & Weekly Caps (Millions · 0 = hide %)",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_secondary,
+            font=("Segoe UI", 8),
+            padx=12,
+            pady=8,
+        ).grid(row=0, column=0, columnspan=3, sticky="w")
+
+        tk.Label(
+            body, text="Provider", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=1, column=0, padx=12, pady=2, sticky="w")
+        tk.Label(
+            body, text="5h (M)", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=1, column=1, padx=6, pady=2)
+        tk.Label(
+            body, text="Weekly (M)", bg=self.palette.bg_root, fg=self.palette.text_muted, font=("Segoe UI Semibold", 8)
+        ).grid(row=1, column=2, padx=12, pady=2)
+
+        limits = self.cfg.get("custom_limits") or {}
+        entries: dict[str, tuple[tk.Entry, tk.Entry]] = {}
+        for row_idx, (key, label) in enumerate((("claude", "Claude"), ("gemini", "Google AI")), start=2):
+            cur = limits.get(key) or DEFAULT_CUSTOM_LIMITS[key]
+            tk.Label(
+                body, text=label, bg=self.palette.bg_root, fg=self.palette.text_primary, font=("Segoe UI", 9)
+            ).grid(row=row_idx, column=0, padx=12, pady=4, sticky="w")
+            e5 = tk.Entry(
+                body, width=8, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
+            )
+            e5.insert(0, str(round(int(cur.get("5h_tokens") or 0) / 1_000_000, 1)))
+            e5.grid(row=row_idx, column=1, padx=6, pady=4)
+            e7 = tk.Entry(
+                body, width=8, bg=self.palette.bg_card, fg=self.palette.text_primary, insertbackground=self.palette.text_primary, relief="flat"
+            )
+            e7.insert(0, str(round(int(cur.get("7d_tokens") or 0) / 1_000_000, 1)))
+            e7.grid(row=row_idx, column=2, padx=12, pady=4)
+            entries[key] = (e5, e7)
+
+        def _save() -> None:
+            new_limits: dict[str, dict[str, int]] = {}
+            for key, (e5, e7) in entries.items():
+                try:
+                    v5 = max(0, int(float(e5.get().strip() or "0") * 1_000_000))
+                except ValueError:
+                    v5 = DEFAULT_CUSTOM_LIMITS[key]["5h_tokens"]
+                try:
+                    v7 = max(0, int(float(e7.get().strip() or "0") * 1_000_000))
+                except ValueError:
+                    v7 = DEFAULT_CUSTOM_LIMITS[key]["7d_tokens"]
+                new_limits[key] = {"5h_tokens": v5, "7d_tokens": v7}
+            self.cfg["custom_limits"] = new_limits
+            self.collector.custom_limits = new_limits
+            save_config(self.cfg)
+            self._close_dropdowns()
+            self.trigger_refresh()
+
+        btn_row = tk.Frame(body, bg=self.palette.bg_root)
+        btn_row.grid(row=4, column=0, columnspan=3, pady=(8, 10))
+        tk.Button(
+            btn_row,
+            text="Save",
+            command=_save,
+            bg=self.palette.bg_pill_active,
+            fg=self.palette.text_primary,
+            relief="flat",
+            padx=14,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="left", padx=4)
+        tk.Button(
+            btn_row,
+            text="Cancel",
+            command=self._close_dropdowns,
+            bg=self.palette.bg_pill,
+            fg=self.palette.text_secondary,
+            relief="flat",
+            padx=12,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="left", padx=4)
+
+        self._anchor_dropdown(win, self.cap_btn)
+        win.bind("<Escape>", lambda _e: self._close_dropdowns())
+        win.bind(
+            "<FocusOut>",
+            lambda _e: win.after(
+                140,
+                lambda: self._close_dropdowns()
+                if (self._budgets_win is win and win.focus_get() is None)
+                else None,
+            ),
+        )
+        win.focus_force()
+
+    def _toggle_compact(self) -> None:
+        self.compact = not self.compact
+        self.cfg["compact"] = self.compact
+        save_config(self.cfg)
+        self._apply_mode()
+
+    def _toggle_pin(self) -> None:
+        self.always_on_top = not self.always_on_top
+        self.cfg["always_on_top"] = self.always_on_top
+        save_config(self.cfg)
+        self.root.attributes("-topmost", self.always_on_top)
+        self.pin_btn.config(
+            fg=self.palette.accent if self.always_on_top else self.palette.text_muted
+        )
+
+    def _cycle_opacity(self) -> None:
+        self.opacity_idx = (self.opacity_idx + 1) % len(OPACITY_STEPS)
+        self.cfg["opacity_idx"] = self.opacity_idx
+        save_config(self.cfg)
+        self.root.attributes("-alpha", OPACITY_STEPS[self.opacity_idx])
+
+    def _quit(self) -> None:
+        self.cfg["x"] = self.root.winfo_x()
+        self.cfg["y"] = self.root.winfo_y()
+        save_config(self.cfg)
+        self.root.destroy()
+
+    def _arm_refresh_timer(self) -> None:
+        if self._refresh_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_job)
+            except Exception:
+                pass
+        self._refresh_job = self.root.after(self.refresh_ms, self._schedule_refresh)
+
+    def _schedule_refresh(self) -> None:
+        self._refresh_job = None
+        self.trigger_refresh()
+        self._arm_refresh_timer()
+
+    def trigger_refresh(self) -> None:
+        if self._is_fetching:
+            return
+        self._is_fetching = True
+        tf = self.timeframe
+
+        def _worker() -> None:
+            try:
+                summaries = self.collector.collect_all(tf)
+                self._result_queue.put((tf, summaries, None))
+            except Exception as exc:
+                self._result_queue.put((tf, None, str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                tf, summaries, err = self._result_queue.get_nowait()
+                if err is not None:
+                    self._on_data_error(err)
+                elif summaries is not None:
+                    self._on_data_ready(tf, summaries)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def _show_provider_filter_menu(self) -> None:
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg="#171C26",
+            fg="#F1F5F9",
+            selectcolor=self.palette.accent,
+            activebackground="#2C364A",
+            activeforeground="#F1F5F9",
+            bd=0,
+        )
+        for s in self._summaries:
+            var = self._provider_vars.get(s.agent)
+            if var is None:
+                var = tk.BooleanVar(value=s.agent not in self.hidden_providers)
+                self._provider_vars[s.agent] = var
+            else:
+                var.set(s.agent not in self.hidden_providers)
+            label = f"{s.display_name} ({s.tier})" if s.tier else s.display_name
+            menu.add_checkbutton(
+                label=label,
+                variable=var,
+                command=lambda a=s.agent, v=var: self._set_provider_visible(a, bool(v.get())),
+            )
+        if self._summaries:
+            menu.add_separator()
+            menu.add_command(label="Show All Providers", command=self._show_all_providers)
+        x = self.filter_btn.winfo_rootx()
+        y = self.filter_btn.winfo_rooty() + self.filter_btn.winfo_height() + 2
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _set_provider_visible(self, agent: str, visible: bool) -> None:
+        if visible:
+            self.hidden_providers.discard(agent)
+        else:
+            self.hidden_providers.add(agent)
+        self.cfg["hidden_providers"] = sorted(self.hidden_providers)
+        save_config(self.cfg)
+        self._sync_provider_visibility()
+
+    def _show_all_providers(self) -> None:
+        self.hidden_providers.clear()
+        self.cfg["hidden_providers"] = []
+        save_config(self.cfg)
+        for var in self._provider_vars.values():
+            var.set(True)
+        self._sync_provider_visibility()
+
+    def _ensure_provider_widgets(self, summaries: list[AgentSummary]) -> None:
+        short_map = {"claude": "C", "codex": "O", "gemini": "G"}
+        for idx, s in enumerate(summaries):
+            if s.agent not in self.cards:
+                card = AgentCard(
+                    self.cards_container,
+                    s.display_name,
+                    s.accent_color,
+                    self.palette,
+                    card_index=idx,
+                    tier=s.tier,
+                    logo_kind=s.logo_kind,
+                    agent_key=s.agent,
+                    on_interact=self._on_card_interact,
+                )
+                card.set_models_visible(self.show_models)
+                self.cards[s.agent] = card
+            if s.agent not in self.compact_pills:
+                short = short_map.get(s.agent, s.display_name[:1].upper())
+                pill = tk.Frame(self.compact_pills_container, bg=self.palette.bg_card, padx=7, pady=3)
+                pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
+                dot = tk.Label(
+                    pill, text="●", bg=self.palette.bg_card, fg=pcol, font=("Segoe UI", 8)
+                )
+                dot.pack(side="left", padx=(0, 3))
+                lbl = tk.Label(
+                    pill,
+                    text=f"{short} 0",
+                    bg=self.palette.bg_card,
+                    fg=self.palette.text_primary,
+                    font=("Consolas", 9, "bold"),
+                )
+                lbl.pack(side="left")
+                self._bind_drag(pill)
+                self._bind_drag(dot)
+                self._bind_drag(lbl)
+                self.compact_pills[s.agent] = (pill, dot, lbl, s.accent_color)
+                self.compact_labels[s.agent] = lbl
+
+    def _sync_provider_visibility(self) -> None:
+        for card in self.cards.values():
+            card.pack_forget()
+        for pill, _d, _l, _c in self.compact_pills.values():
+            pill.pack_forget()
+        self.empty_lbl.pack_forget()
+
+        visible_summaries = [s for s in self._summaries if s.agent not in self.hidden_providers]
+        for idx, s in enumerate(visible_summaries):
+            card = self.cards.get(s.agent)
+            if card:
+                card.card_index = idx
+                card.pack(fill="x", pady=(0, 6))
+            pill_tuple = self.compact_pills.get(s.agent)
+            if pill_tuple:
+                pill_tuple[0].pack(side="left", padx=(0, 6))
+
+        if not visible_summaries:
+            self.empty_lbl.pack(fill="x", pady=(0, 6))
+
+        self.daily_chart.update_data(visible_summaries)
+        self.heatmap_card.update_data(self._summaries)
+
+        grand_total = sum(s.total_tokens for s in visible_summaries)
+        self.grand_total_lbl.config(
+            text=f"Total ({TIMEFRAME_LABELS[self.timeframe]}): {format_tokens(grand_total)}"
+        )
+        self._fit_window()
+
+    def _on_data_ready(self, tf: str, summaries: list[AgentSummary]) -> None:
+        self._is_fetching = False
+        if tf != self.timeframe:
+            self.trigger_refresh()
+            return
+
+        self._summaries = summaries
+        self._ensure_provider_widgets(summaries)
+
+        total_5h_all = sum(s.window_5h_tokens for s in summaries)
+        total_7d_all = sum(s.window_7d_tokens for s in summaries)
+
+        short_map = {"claude": "C", "codex": "O", "gemini": "G"}
+        for s in summaries:
+            card = self.cards.get(s.agent)
+            if card:
+                card.update_data(s, total_5h_all, total_7d_all)
+            clbl = self.compact_labels.get(s.agent)
+            if clbl:
+                short = short_map.get(s.agent, s.display_name[:1].upper())
+                clbl.config(text=f"{short} {format_tokens(s.total_tokens)}")
+
+        self._sync_provider_visibility()
+        self.status_lbl.config(text=f"Updated {datetime.now().strftime('%H:%M:%S')}")
+
+        # Update responsive gauge target from peak 5h usage across visible providers
+        used_ratios = []
+        for s in summaries:
+            if s.agent in self.hidden_providers:
+                continue
+            if s.avail_5h_pct is not None:
+                used_ratios.append(max(0.0, min(1.0, (100.0 - s.avail_5h_pct) / 100.0)))
+        if used_ratios:
+            peak = max(used_ratios)
+            self._gauge_target_load = peak
+            self._gauge_tip.text = f"Peak 5h load: {peak * 100:.0f}% used · Drag to move"
+
+    def _on_data_error(self, message: str) -> None:
+        self._is_fetching = False
+        self.status_lbl.config(text=f"Error: {message[:28]}")
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> None:
+    app = TokenMeterApp()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

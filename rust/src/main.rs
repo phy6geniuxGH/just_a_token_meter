@@ -1,0 +1,1165 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod collectors;
+
+use chrono::{Datelike, Duration as ChronoDuration, Local};
+use collectors::{
+    collect_all, format_relative_time, format_reset_time_and_eta, format_tokens, AgentSummary,
+    CustomCaps, Timeframe,
+};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Single,
+    Gradient,
+    Spring,
+    Summer,
+    Fall,
+    Winter,
+    Animated,
+    Interactive,
+}
+
+impl ThemeMode {
+    fn label(self) -> &'static str {
+        match self {
+            ThemeMode::Single => "Single",
+            ThemeMode::Gradient => "Gradient",
+            ThemeMode::Spring => "Spring",
+            ThemeMode::Summer => "Summer",
+            ThemeMode::Fall => "Fall",
+            ThemeMode::Winter => "Winter",
+            ThemeMode::Animated => "Animated",
+            ThemeMode::Interactive => "Interactive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChartMode {
+    Bar,
+    Area,
+}
+
+const DAILY_RANGES: [(&str, usize); 6] = [
+    ("3D", 3),
+    ("5D", 5),
+    ("7D", 7),
+    ("2W", 14),
+    ("1M", 30),
+    ("3M", 90),
+];
+
+const HEATMAP_RANGES: [(&str, usize); 4] = [
+    ("3M", 13),
+    ("6M", 26),
+    ("9M", 39),
+    ("1Y", 53),
+];
+
+struct TokenMeterApp {
+    timeframe: Timeframe,
+    summaries: Vec<AgentSummary>,
+    hidden_providers: HashSet<String>,
+    show_models: bool,
+    show_charts: bool,
+    always_on_top: bool,
+    theme_mode: ThemeMode,
+    colorblind: bool,
+    single_accent: Color32,
+    caps: CustomCaps,
+    // Daily chart state
+    daily_mode: ChartMode,
+    daily_days: usize,
+    daily_selected_idx: usize,
+    daily_filter: Option<String>,
+    // Heatmap state
+    heatmap_weeks: usize,
+    heatmap_filter: Option<String>,
+    // Refresh
+    last_refresh: Instant,
+    rx: Option<Receiver<Vec<AgentSummary>>>,
+    start_time: Instant,
+}
+
+impl TokenMeterApp {
+    fn new() -> Self {
+        let mut app = Self {
+            timeframe: Timeframe::FiveH,
+            summaries: Vec::new(),
+            hidden_providers: HashSet::new(),
+            show_models: true,
+            show_charts: true,
+            always_on_top: true,
+            theme_mode: ThemeMode::Single,
+            colorblind: false,
+            single_accent: Color32::from_rgb(56, 189, 248),
+            caps: CustomCaps::default(),
+            daily_mode: ChartMode::Bar,
+            daily_days: 7,
+            daily_selected_idx: 6,
+            daily_filter: None,
+            heatmap_weeks: 26, // 6M square default
+            heatmap_filter: None,
+            last_refresh: Instant::now() - Duration::from_secs(10),
+            rx: None,
+            start_time: Instant::now(),
+        };
+        app.trigger_refresh();
+        app
+    }
+
+    fn trigger_refresh(&mut self) {
+        if self.rx.is_some() {
+            return;
+        }
+        let tf = self.timeframe;
+        let caps = self.caps.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.last_refresh = Instant::now();
+        thread::spawn(move || {
+            let data = collect_all(tf, &caps);
+            let _ = tx.send(data);
+        });
+    }
+
+    fn provider_color(&self, agent: &str, default_rgb: [u8; 3]) -> Color32 {
+        if self.colorblind {
+            match agent {
+                "claude" => Color32::from_rgb(230, 159, 0),
+                "codex" => Color32::from_rgb(86, 180, 233),
+                "gemini" => Color32::from_rgb(204, 121, 167),
+                _ => Color32::from_rgb(0, 158, 115),
+            }
+        } else {
+            Color32::from_rgb(default_rgb[0], default_rgb[1], default_rgb[2])
+        }
+    }
+
+    fn active_accent(&self) -> Color32 {
+        match self.theme_mode {
+            ThemeMode::Single | ThemeMode::Interactive => self.single_accent,
+            ThemeMode::Gradient => Color32::from_rgb(168, 85, 247),
+            ThemeMode::Spring => Color32::from_rgb(244, 114, 182),
+            ThemeMode::Summer => Color32::from_rgb(251, 191, 36),
+            ThemeMode::Fall => Color32::from_rgb(249, 115, 22),
+            ThemeMode::Winter => Color32::from_rgb(125, 211, 252),
+            ThemeMode::Animated => {
+                let t = (self.start_time.elapsed().as_secs_f32() * 0.25) % 1.0;
+                hsv_to_color32(t, 0.72, 0.94)
+            }
+        }
+    }
+
+    fn draw_gauge_icon(ui: &mut egui::Ui, accent: Color32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 15.0), egui::Sense::hover());
+        let p = ui.painter();
+        let c = Pos2::new(rect.center().x, rect.bottom() - 3.0);
+        let r = 6.5_f32;
+        let pts: Vec<Pos2> = (0..=14)
+            .map(|i| {
+                let ang = std::f32::consts::PI * (1.0 - i as f32 / 14.0);
+                Pos2::new(c.x + ang.cos() * r, c.y - ang.sin() * r)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, accent)));
+        p.line_segment(
+            [c, Pos2::new(c.x + 3.8, c.y - 4.8)],
+            Stroke::new(1.5_f32, Color32::from_rgb(241, 245, 249)),
+        );
+        p.circle_filled(c, 1.8, accent);
+    }
+
+    fn draw_provider_logo(ui: &mut egui::Ui, kind: &str, color: Color32, size: f32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(size, size), egui::Sense::hover());
+        let p = ui.painter();
+        let c = rect.center();
+        let s = size / 16.0;
+        match kind {
+            "claude" => {
+                for i in 0..8 {
+                    let ang = (i as f32 * 45.0 + 15.0).to_radians();
+                    let r = (if i % 2 == 0 { 6.5 } else { 5.0 }) * s;
+                    p.line_segment(
+                        [c, Pos2::new(c.x + ang.cos() * r, c.y + ang.sin() * r)],
+                        Stroke::new(1.5_f32 * s, color),
+                    );
+                }
+                p.circle_filled(c, 1.8 * s, color);
+            }
+            "openai" => {
+                for i in 0..6 {
+                    let ang = (i as f32 * 60.0).to_radians();
+                    let center = Pos2::new(c.x + ang.cos() * 3.0 * s, c.y + ang.sin() * 3.0 * s);
+                    p.circle_stroke(center, 2.8 * s, Stroke::new(1.2_f32 * s, color));
+                }
+            }
+            "google" => {
+                let pts = vec![
+                    Pos2::new(c.x, rect.top() + s),
+                    Pos2::new(c.x + 2.0 * s, c.y - 2.0 * s),
+                    Pos2::new(rect.right() - s, c.y),
+                    Pos2::new(c.x + 2.0 * s, c.y + 2.0 * s),
+                    Pos2::new(c.x, rect.bottom() - s),
+                    Pos2::new(c.x - 2.0 * s, c.y + 2.0 * s),
+                    Pos2::new(rect.left() + s, c.y),
+                    Pos2::new(c.x - 2.0 * s, c.y - 2.0 * s),
+                ];
+                p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            }
+            _ => {
+                p.circle_filled(c, 4.5 * s, color);
+            }
+        }
+    }
+
+    fn draw_daily_chart(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        let bg_card = Color32::from_rgb(22, 27, 36);
+        let text_muted = Color32::from_rgb(100, 116, 139);
+
+        let card_frame = egui::Frame::new()
+            .fill(bg_card)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(8));
+
+        card_frame.show(ui, |ui| {
+            let today = Local::now().date_naive();
+            let n = self.daily_days;
+            if self.daily_selected_idx >= n {
+                self.daily_selected_idx = n - 1;
+            }
+            let days: Vec<_> = (0..n)
+                .map(|i| today - ChronoDuration::days((n - 1 - i) as i64))
+                .collect();
+
+            let visible_all: Vec<&AgentSummary> = self
+                .summaries
+                .iter()
+                .filter(|s| !self.hidden_providers.contains(&s.agent))
+                .collect();
+
+            let active_list: Vec<&AgentSummary> = match &self.daily_filter {
+                Some(f) => visible_all.iter().copied().filter(|s| &s.agent == f).collect(),
+                None => visible_all.clone(),
+            };
+
+            let mut day_totals = vec![0u64; n];
+            let mut day_stacks: Vec<Vec<(&AgentSummary, u64)>> = vec![Vec::new(); n];
+            for (i, d) in days.iter().enumerate() {
+                let dk = d.format("%Y-%m-%d").to_string();
+                for s in &active_list {
+                    let v = *s.daily_tokens.get(&dk).unwrap_or(&0);
+                    if v > 0 {
+                        day_stacks[i].push((s, v));
+                        day_totals[i] += v;
+                    }
+                }
+            }
+
+            let sel_day = days[self.daily_selected_idx];
+            let sel_tot = day_totals[self.daily_selected_idx];
+
+            // Header row
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("DAILY USAGE")
+                        .strong()
+                        .size(10.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                if ui
+                    .selectable_label(self.daily_mode == ChartMode::Bar, RichText::new("Bar").size(10.0))
+                    .clicked()
+                {
+                    self.daily_mode = ChartMode::Bar;
+                }
+                if ui
+                    .selectable_label(self.daily_mode == ChartMode::Area, RichText::new("Area").size(10.0))
+                    .clicked()
+                {
+                    self.daily_mode = ChartMode::Area;
+                }
+                if ui
+                    .selectable_label(self.daily_filter.is_none(), RichText::new("All").size(10.0))
+                    .clicked()
+                {
+                    self.daily_filter = None;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            sel_day.format("%b %e").to_string().trim(),
+                            format_tokens(sel_tot)
+                        ))
+                        .monospace()
+                        .strong()
+                        .size(10.5)
+                        .color(Color32::WHITE),
+                    );
+                });
+            });
+
+            // Range pills
+            ui.columns(DAILY_RANGES.len(), |cols| {
+                for (i, &(lbl, rdays)) in DAILY_RANGES.iter().enumerate() {
+                    let active = self.daily_days == rdays;
+                    if cols[i]
+                        .add(
+                            egui::Button::new(RichText::new(lbl).size(9.5))
+                                .fill(if active {
+                                    Color32::from_rgb(44, 54, 74)
+                                } else {
+                                    Color32::from_rgb(27, 33, 46)
+                                })
+                                .min_size(Vec2::new(cols[i].available_width(), 18.0)),
+                        )
+                        .clicked()
+                    {
+                        self.daily_days = rdays;
+                        self.daily_selected_idx = rdays - 1;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Plot canvas
+            let desired = Vec2::new(ui.available_width(), 96.0);
+            let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+            let p = ui.painter();
+            let pad_l = 32.0_f32;
+            let pad_r = 6.0_f32;
+            let pad_t = 12.0_f32;
+            let pad_b = 18.0_f32;
+            let plot = Rect::from_min_max(
+                Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+                Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+            );
+            let max_v = (*day_totals.iter().max().unwrap_or(&1)).max(1) as f32;
+            let col_w = plot.width() / n as f32;
+
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let idx = ((pos.x - plot.left()) / col_w).floor() as isize;
+                    if idx >= 0 && (idx as usize) < n {
+                        self.daily_selected_idx = idx as usize;
+                    }
+                }
+            }
+
+            // Baseline
+            p.line_segment(
+                [Pos2::new(plot.left(), plot.bottom()), Pos2::new(plot.right(), plot.bottom())],
+                Stroke::new(1.0_f32, Color32::from_rgb(35, 42, 58)),
+            );
+
+            let mut pts = Vec::with_capacity(n);
+            for i in 0..n {
+                let cx = plot.left() + col_w * (i as f32 + 0.5);
+                let top_y = plot.bottom() - (day_totals[i] as f32 / max_v) * plot.height();
+                pts.push(Pos2::new(cx, top_y));
+            }
+
+            if self.daily_mode == ChartMode::Area && pts.len() >= 2 {
+                let line_col = if active_list.len() == 1 {
+                    self.provider_color(&active_list[0].agent, active_list[0].accent_rgb)
+                } else {
+                    accent
+                };
+                for i in 0..(pts.len() - 1) {
+                    let p0 = pts[i];
+                    let p1 = pts[i + 1];
+                    let quad = vec![
+                        p0,
+                        p1,
+                        Pos2::new(p1.x, plot.bottom()),
+                        Pos2::new(p0.x, plot.bottom()),
+                    ];
+                    p.add(egui::Shape::convex_polygon(
+                        quad,
+                        line_col.gamma_multiply(0.22),
+                        Stroke::NONE,
+                    ));
+                }
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, line_col)));
+                for (i, &pt) in pts.iter().enumerate() {
+                    if n <= 14 || i == self.daily_selected_idx {
+                        p.circle_filled(
+                            pt,
+                            if i == self.daily_selected_idx { 3.5 } else { 2.0 },
+                            if i == self.daily_selected_idx { Color32::WHITE } else { line_col },
+                        );
+                    }
+                }
+            } else {
+                let bar_w = (col_w * 0.62).clamp(2.0, 24.0);
+                for i in 0..n {
+                    let cx = pts[i].x;
+                    let mut cur_y = plot.bottom();
+                    for (s, v) in &day_stacks[i] {
+                        let sh = ((*v as f32 / max_v) * plot.height()).max(1.5);
+                        let y0 = (cur_y - sh).max(plot.top());
+                        let col = self.provider_color(&s.agent, s.accent_rgb);
+                        p.rect_filled(
+                            Rect::from_min_max(Pos2::new(cx - bar_w / 2.0, y0), Pos2::new(cx + bar_w / 2.0, cur_y)),
+                            CornerRadius::ZERO,
+                            col,
+                        );
+                        cur_y = y0;
+                    }
+                }
+            }
+
+            // Selected marker triangle
+            let scx = pts[self.daily_selected_idx].x;
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(scx, plot.bottom() + 3.0),
+                    Pos2::new(scx - 3.5, plot.bottom() + 8.0),
+                    Pos2::new(scx + 3.5, plot.bottom() + 8.0),
+                ],
+                accent,
+                Stroke::NONE,
+            ));
+
+            // Clickable provider icon share pills
+            ui.add_space(3.0);
+            let sel_dk = sel_day.format("%Y-%m-%d").to_string();
+            let all_sel_tot: u64 = visible_all
+                .iter()
+                .map(|s| *s.daily_tokens.get(&sel_dk).unwrap_or(&0))
+                .sum();
+            let pill_items: Vec<(String, String, u64, Color32)> = visible_all
+                .iter()
+                .take(3)
+                .map(|s| {
+                    let v = *s.daily_tokens.get(&sel_dk).unwrap_or(&0);
+                    let pcol = self.provider_color(&s.agent, s.accent_rgb);
+                    (s.agent.clone(), s.logo_kind.clone(), v, pcol)
+                })
+                .collect();
+            let cols_n = pill_items.len().clamp(1, 3);
+            ui.columns(cols_n, |cols| {
+                for (idx, (agent, logo_kind, v, pcol)) in pill_items.iter().enumerate() {
+                    let pct = if all_sel_tot > 0 {
+                        (*v as f64 / all_sel_tot as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    let is_sel = self.daily_filter.as_deref() == Some(agent.as_str());
+                    let resp = egui::Frame::new()
+                        .fill(if is_sel {
+                            blend_color(bg_card, *pcol, 0.25)
+                        } else {
+                            Color32::from_rgb(29, 36, 50)
+                        })
+                        .stroke(if is_sel {
+                            Stroke::new(1.0_f32, *pcol)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .inner_margin(egui::Margin::symmetric(5, 3))
+                        .show(&mut cols[idx], |ui| {
+                            ui.horizontal(|ui| {
+                                Self::draw_provider_logo(ui, logo_kind, *pcol, 12.0);
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", pct))
+                                        .monospace()
+                                        .strong()
+                                        .size(10.0)
+                                        .color(Color32::WHITE),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format_tokens(*v))
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(text_muted),
+                                    );
+                                });
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        if is_sel {
+                            self.daily_filter = None;
+                        } else {
+                            self.daily_filter = Some(agent.clone());
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn draw_heatmap(&mut self, ui: &mut egui::Ui) {
+        let bg_card = Color32::from_rgb(22, 27, 36);
+        let text_muted = Color32::from_rgb(100, 116, 139);
+
+        let card_frame = egui::Frame::new()
+            .fill(bg_card)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(8));
+
+        card_frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("ACTIVITY")
+                        .strong()
+                        .size(10.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    for (agent, kind, rgb) in [
+                        ("gemini", "google", [76, 139, 245]),
+                        ("codex", "openai", [16, 163, 127]),
+                        ("claude", "claude", [224, 122, 95]),
+                    ] {
+                        let active = self.heatmap_filter.as_deref() == Some(agent);
+                        let pcol = self.provider_color(agent, rgb);
+                        let r = egui::Frame::new()
+                            .fill(if active {
+                                Color32::from_rgb(44, 54, 74)
+                            } else {
+                                Color32::from_rgb(27, 33, 46)
+                            })
+                            .stroke(if active { Stroke::new(1.0_f32, pcol) } else { Stroke::NONE })
+                            .inner_margin(egui::Margin::same(3))
+                            .show(ui, |ui| {
+                                Self::draw_provider_logo(ui, kind, pcol, 11.0);
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if r.clicked() {
+                            self.heatmap_filter = Some(agent.to_string());
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.heatmap_filter.is_none(), RichText::new("All").size(10.0))
+                        .clicked()
+                    {
+                        self.heatmap_filter = None;
+                    }
+                });
+            });
+
+            // 3M | 6M | 9M | 1Y range pills
+            ui.columns(HEATMAP_RANGES.len(), |cols| {
+                for (i, &(lbl, wks)) in HEATMAP_RANGES.iter().enumerate() {
+                    let active = self.heatmap_weeks == wks;
+                    if cols[i]
+                        .add(
+                            egui::Button::new(RichText::new(lbl).size(9.5))
+                                .fill(if active {
+                                    Color32::from_rgb(44, 54, 74)
+                                } else {
+                                    Color32::from_rgb(27, 33, 46)
+                                })
+                                .min_size(Vec2::new(cols[i].available_width(), 18.0)),
+                        )
+                        .clicked()
+                    {
+                        self.heatmap_weeks = wks;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+
+            let mut daily: HashMap<String, u64> = HashMap::new();
+            for s in &self.summaries {
+                if let Some(ref f) = self.heatmap_filter {
+                    if &s.agent != f {
+                        continue;
+                    }
+                }
+                for (dk, &v) in &s.daily_tokens {
+                    *daily.entry(dk.clone()).or_insert(0) += v;
+                }
+            }
+
+            let today = Local::now().date_naive();
+            let monday_this_week =
+                today - ChronoDuration::days(today.weekday().num_days_from_monday() as i64);
+            let start_monday = monday_this_week - ChronoDuration::weeks((self.heatmap_weeks - 1) as i64);
+
+            let mut vals: Vec<u64> = Vec::new();
+            let mut total_range = 0u64;
+            for wk in 0..self.heatmap_weeks {
+                for dow in 0..7 {
+                    let d = start_monday + ChronoDuration::days((wk * 7 + dow) as i64);
+                    if d > today {
+                        continue;
+                    }
+                    let v = *daily.get(&d.format("%Y-%m-%d").to_string()).unwrap_or(&0);
+                    total_range += v;
+                    if v > 0 {
+                        vals.push(v);
+                    }
+                }
+            }
+            vals.sort_unstable();
+            let (q1, q2, q3) = if vals.is_empty() {
+                (1, 1, 1)
+            } else {
+                (
+                    vals[vals.len() / 4],
+                    vals[vals.len() / 2],
+                    vals[(vals.len() * 3) / 4],
+                )
+            };
+
+            let empty = Color32::from_rgb(19, 23, 32);
+            let ramp = if self.colorblind && self.heatmap_filter.is_none() {
+                [
+                    empty,
+                    Color32::from_rgb(30, 78, 121),
+                    Color32::from_rgb(43, 140, 190),
+                    Color32::from_rgb(123, 204, 196),
+                    Color32::from_rgb(240, 228, 66),
+                ]
+            } else {
+                let peak = match self.heatmap_filter.as_deref() {
+                    Some("claude") => self.provider_color("claude", [224, 122, 95]),
+                    Some("codex") => self.provider_color("codex", [16, 163, 127]),
+                    Some("gemini") => self.provider_color("gemini", [76, 139, 245]),
+                    _ => Color32::from_rgb(34, 197, 94),
+                };
+                [
+                    empty,
+                    blend_color(empty, peak, 0.30),
+                    blend_color(empty, peak, 0.55),
+                    blend_color(empty, peak, 0.80),
+                    peak,
+                ]
+            };
+
+            let avail_w = ui.available_width();
+            let gap = 2.5_f32;
+            let cell = if self.heatmap_weeks == 26 {
+                ((avail_w - gap * 25.0) / 26.0).clamp(8.0, 12.0)
+            } else if self.heatmap_weeks == 13 {
+                12.0
+            } else {
+                10.5
+            };
+            let step = cell + gap;
+            let grid_w = (self.heatmap_weeks as f32) * step;
+            let grid_h = 7.0 * step + 2.0;
+
+            egui::ScrollArea::horizontal()
+                .id_salt("heatmap_hscroll")
+                .show(ui, |ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(grid_w.max(avail_w), grid_h), egui::Sense::hover());
+                    let p = ui.painter();
+                    for wk in 0..self.heatmap_weeks {
+                        for dow in 0..7 {
+                            let d = start_monday + ChronoDuration::days((wk * 7 + dow) as i64);
+                            if d > today {
+                                continue;
+                            }
+                            let v = *daily.get(&d.format("%Y-%m-%d").to_string()).unwrap_or(&0);
+                            let lvl = if v == 0 {
+                                0
+                            } else if v <= q1 {
+                                1
+                            } else if v <= q2 {
+                                2
+                            } else if v <= q3 {
+                                3
+                            } else {
+                                4
+                            };
+                            let tl = Pos2::new(
+                                rect.left() + wk as f32 * step,
+                                rect.top() + dow as f32 * step,
+                            );
+                            p.rect_filled(
+                                Rect::from_min_size(tl, Vec2::new(cell, cell)),
+                                CornerRadius::same(1),
+                                ramp[lvl],
+                            );
+                        }
+                    }
+                });
+
+            ui.label(
+                RichText::new(format!("Total: {}", format_tokens(total_range)))
+                    .size(9.5)
+                    .color(text_muted),
+            );
+        });
+    }
+}
+
+fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn hsv_to_color32(h: f32, s: f32, v: f32) -> Color32 {
+    let i = (h * 6.0).floor() as i32;
+    let f = h * 6.0 - i as f32;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match i.rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+}
+
+impl eframe::App for TokenMeterApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.rx {
+            if let Ok(data) = rx.try_recv() {
+                self.summaries = data;
+                self.rx = None;
+            }
+        }
+        if self.last_refresh.elapsed() >= Duration::from_secs(3) {
+            self.trigger_refresh();
+        }
+        if self.theme_mode == ThemeMode::Animated {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        let accent = self.active_accent();
+        let bg_root = Color32::from_rgb(15, 18, 24);
+        let bg_card = Color32::from_rgb(22, 27, 36);
+        let text_muted = Color32::from_rgb(100, 116, 139);
+
+        let panel_frame = egui::Frame::new()
+            .fill(bg_root)
+            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
+            .inner_margin(egui::Margin::same(10));
+
+        egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            // Header
+            let header_resp = ui
+                .horizontal(|ui| {
+                    Self::draw_gauge_icon(ui, accent);
+                    ui.label(
+                        RichText::new("TOKEN METER")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(241, 245, 249)),
+                    );
+                    ui.label(
+                        RichText::new("● 3s")
+                            .size(10.0)
+                            .color(Color32::from_rgb(34, 197, 94)),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close Token Meter").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        if ui
+                            .small_button("PIN")
+                            .on_hover_text("Toggle always on top")
+                            .clicked()
+                        {
+                            self.always_on_top = !self.always_on_top;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                if self.always_on_top {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                },
+                            ));
+                        }
+                        if ui
+                            .small_button("VIZ")
+                            .on_hover_text("Show / hide daily chart & heatmap")
+                            .clicked()
+                        {
+                            self.show_charts = !self.show_charts;
+                        }
+                        if ui
+                            .small_button("MOD")
+                            .on_hover_text("Show / hide per-model breakdown")
+                            .clicked()
+                        {
+                            self.show_models = !self.show_models;
+                        }
+                        ui.menu_button("CAP▾", |ui| {
+                            ui.label(RichText::new("Caps in Millions (0 = hide %)").size(10.0));
+                            ui.horizontal(|ui| {
+                                ui.label("Claude 5h/Wk:");
+                                ui.add(egui::DragValue::new(&mut self.caps.claude_5h_m).speed(5.0));
+                                ui.add(egui::DragValue::new(&mut self.caps.claude_7d_m).speed(25.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Google 5h/Wk:");
+                                ui.add(egui::DragValue::new(&mut self.caps.google_5h_m).speed(5.0));
+                                ui.add(egui::DragValue::new(&mut self.caps.google_7d_m).speed(25.0));
+                            });
+                            if ui.button("Apply").clicked() {
+                                self.trigger_refresh();
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button("THM▾", |ui| {
+                            for m in [
+                                ThemeMode::Single,
+                                ThemeMode::Gradient,
+                                ThemeMode::Spring,
+                                ThemeMode::Summer,
+                                ThemeMode::Fall,
+                                ThemeMode::Winter,
+                                ThemeMode::Animated,
+                                ThemeMode::Interactive,
+                            ] {
+                                if ui.selectable_label(self.theme_mode == m, m.label()).clicked() {
+                                    self.theme_mode = m;
+                                }
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.colorblind, "Colorblind-Safe (Okabe-Ito)");
+                        });
+                        ui.menu_button("AI▾", |ui| {
+                            for s in &self.summaries {
+                                let mut visible = !self.hidden_providers.contains(&s.agent);
+                                let lbl = if s.tier.is_empty() {
+                                    s.display_name.clone()
+                                } else {
+                                    format!("{} ({})", s.display_name, s.tier)
+                                };
+                                if ui.checkbox(&mut visible, lbl).changed() {
+                                    if visible {
+                                        self.hidden_providers.remove(&s.agent);
+                                    } else {
+                                        self.hidden_providers.insert(s.agent.clone());
+                                    }
+                                }
+                            }
+                        });
+                    });
+                })
+                .response;
+
+            if header_resp.interact(egui::Sense::drag()).dragged() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            ui.add_space(6.0);
+
+            // Flush timeframe tabs
+            ui.columns(5, |cols| {
+                for (i, tf) in Timeframe::ALL.iter().enumerate() {
+                    let active = self.timeframe == *tf;
+                    let btn = egui::Button::new(
+                        RichText::new(tf.label())
+                            .size(11.0)
+                            .color(if active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(148, 163, 184)
+                            }),
+                    )
+                    .fill(if active {
+                        Color32::from_rgb(44, 54, 74)
+                    } else {
+                        Color32::from_rgb(27, 33, 46)
+                    })
+                    .min_size(Vec2::new(cols[i].available_width(), 22.0));
+                    if cols[i].add(btn).clicked() {
+                        self.timeframe = *tf;
+                        self.trigger_refresh();
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Scrollable body (cards + charts)
+            let mut grand_total = 0u64;
+            let body_h = (ui.available_height() - 22.0).max(120.0);
+            egui::ScrollArea::vertical()
+                .max_height(body_h)
+                .show(ui, |ui| {
+                    let summaries_clone = self.summaries.clone();
+                    for s in &summaries_clone {
+                        if self.hidden_providers.contains(&s.agent) {
+                            continue;
+                        }
+                        grand_total += s.total_tokens;
+                        let pcol = self.provider_color(&s.agent, s.accent_rgb);
+
+                        let card_frame = egui::Frame::new()
+                            .fill(bg_card)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(8));
+
+                        card_frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                Self::draw_provider_logo(ui, &s.logo_kind, pcol, 16.0);
+                                ui.label(
+                                    RichText::new(&s.display_name)
+                                        .strong()
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(241, 245, 249)),
+                                );
+                                if !s.tier.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(27, 33, 46))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(&s.tier)
+                                                    .strong()
+                                                    .size(9.5)
+                                                    .color(pcol),
+                                            );
+                                        });
+                                }
+                                ui.label(
+                                    RichText::new(format_relative_time(s.last_activity))
+                                        .size(10.0)
+                                        .color(text_muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format_tokens(s.total_tokens))
+                                            .monospace()
+                                            .strong()
+                                            .size(13.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(4.0);
+
+                            for (tag, tokens, avail_opt, is_live) in [
+                                ("5h", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live),
+                                ("Wk", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(tag).size(10.5).color(text_muted));
+                                    let avail = avail_opt.unwrap_or(0.0);
+                                    let warn_red = if self.colorblind {
+                                        Color32::from_rgb(213, 94, 0)
+                                    } else {
+                                        Color32::from_rgb(239, 68, 68)
+                                    };
+                                    let warn_amb = if self.colorblind {
+                                        Color32::from_rgb(240, 228, 66)
+                                    } else {
+                                        Color32::from_rgb(245, 158, 11)
+                                    };
+                                    let bar_color = if avail_opt.is_some() && avail <= 10.0 {
+                                        warn_red
+                                    } else if avail_opt.is_some() && avail <= 25.0 {
+                                        warn_amb
+                                    } else if self.theme_mode == ThemeMode::Gradient
+                                        || self.theme_mode == ThemeMode::Animated
+                                    {
+                                        accent
+                                    } else {
+                                        pcol
+                                    };
+
+                                    let label_text = if let Some(a) = avail_opt {
+                                        let alert = if a <= 10.0 { "! " } else { "" };
+                                        let pfx = if is_live { "" } else { "~" };
+                                        format!("{}{}{:.0}% left ({})", alert, pfx, a, format_tokens(tokens))
+                                    } else {
+                                        format_tokens(tokens)
+                                    };
+
+                                    let bar_w = (ui.available_width() - 138.0).max(40.0);
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::new(bar_w, 6.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgb(35, 42, 58),
+                                    );
+                                    let fill_w = rect.width() * (avail / 100.0).clamp(0.0, 1.0);
+                                    if fill_w > 0.5 {
+                                        let fill_rect =
+                                            Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+                                        ui.painter().rect_filled(fill_rect, CornerRadius::same(2), bar_color);
+                                    }
+
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(label_text)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(if avail_opt.is_some() && avail <= 25.0 {
+                                                    bar_color
+                                                } else {
+                                                    Color32::from_rgb(226, 232, 240)
+                                                }),
+                                        );
+                                    });
+                                });
+                            }
+
+                            // Proportional model highlight chips
+                            if self.show_models && !s.model_usage.is_empty() {
+                                ui.add_space(3.0);
+                                let max_m = s.model_usage.iter().map(|(_, t)| *t).max().unwrap_or(0);
+                                egui::Grid::new(format!("models_{}", s.agent))
+                                    .num_columns(3)
+                                    .spacing([4.0, 3.0])
+                                    .show(ui, |ui| {
+                                        for (i, (mname, tok)) in s.model_usage.iter().enumerate() {
+                                            let active = *tok > 0 && max_m > 0;
+                                            let ratio = if active {
+                                                *tok as f32 / max_m as f32
+                                            } else {
+                                                0.0
+                                            };
+                                            let fill = if active {
+                                                blend_color(bg_card, pcol, 0.14 + 0.30 * ratio)
+                                            } else {
+                                                Color32::from_rgb(19, 23, 32)
+                                            };
+                                            let stroke = if active {
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    blend_color(bg_card, pcol, 0.35 + 0.55 * ratio),
+                                                )
+                                            } else {
+                                                Stroke::NONE
+                                            };
+                                            egui::Frame::new()
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(96.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(mname).size(10.0).color(
+                                                                if active {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    Color32::from_rgb(71, 85, 105)
+                                                                },
+                                                            ),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format_tokens(*tok))
+                                                                        .monospace()
+                                                                        .strong()
+                                                                        .size(10.0)
+                                                                        .color(if active {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            Color32::from_rgb(71, 85, 105)
+                                                                        }),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            if (i + 1) % 3 == 0 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            }
+
+                            // Reset footer
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "5h ↻ {}",
+                                        format_reset_time_and_eta(s.resets_5h_at, false)
+                                    ))
+                                    .size(9.5)
+                                    .color(text_muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Wk ↻ {}",
+                                            format_reset_time_and_eta(s.resets_7d_at, true)
+                                        ))
+                                        .size(9.5)
+                                        .color(text_muted),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(5.0);
+                    }
+
+                    if self.show_charts {
+                        self.draw_daily_chart(ui, accent);
+                        ui.add_space(5.0);
+                        self.draw_heatmap(ui);
+                    }
+                });
+
+            // Pinned Footer
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Total ({}): {}",
+                        self.timeframe.label(),
+                        format_tokens(grand_total)
+                    ))
+                    .strong()
+                    .size(11.0)
+                    .color(Color32::from_rgb(241, 245, 249)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("Updated {}", Local::now().format("%H:%M:%S")))
+                            .size(10.0)
+                            .color(text_muted),
+                    );
+                });
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([396.0, 820.0])
+            .with_min_inner_size([340.0, 320.0])
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_resizable(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Token Meter",
+        options,
+        Box::new(|_cc| Ok(Box::new(TokenMeterApp::new()))),
+    )
+}

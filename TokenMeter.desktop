@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Token Meter
+Comment=Always-on-top CLI token meter for Claude, OpenAI, and Google AI
+Exec=python3 token_meter.py
+Terminal=false
+Categories=Utility;Development;

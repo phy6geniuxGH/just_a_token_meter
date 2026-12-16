@@ -1,0 +1,18 @@
+[package]
+name = "token-meter"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight always-on-top desktop token meter for Claude, OpenAI, and Google AI Pro CLIs"
+
+[dependencies]
+chrono = "0.4"
+dirs = "5"
+eframe = "0.31"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+walkdir = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

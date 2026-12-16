@@ -1,0 +1,1098 @@
+"""Local CLI token usage collectors for Claude Code, Codex CLI, and Gemini/Antigravity CLI.
+
+Supports:
+- 5h rolling window, Today, 7d (Weekly), 30d, and All-time views
+- Separate 5h and Weekly (7d) usage & rate-limit tracking (with reset countdowns for Codex)
+- Per-model family breakdowns (Claude: Opus/Sonnet/Haiku; OpenAI: Astra/Sol/Terra/Luna;
+  Google AI Pro / Gemini: Neon/Carbon/Hydrogen/Pro/Flash)
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+
+TIMEFRAMES = ("5h", "today", "7d", "30d", "all")
+TIMEFRAME_LABELS = {
+    "5h": "5h",
+    "today": "Today",
+    "7d": "7d",
+    "30d": "30d",
+    "all": "All",
+}
+
+CANONICAL_MODELS: dict[str, tuple[str, ...]] = {
+    "claude": ("Opus", "Sonnet", "Haiku"),
+    "codex": ("Astra", "Sol", "Terra", "Luna"),
+    "gemini": ("Neon", "Carbon", "Hydrogen", "Pro", "Flash", "Opus", "Sonnet"),
+    "opencode": ("Default",),
+    "copilot": ("Default",),
+    "cursor": ("Default",),
+    "aider": ("Default",),
+}
+
+DEFAULT_CUSTOM_LIMITS: dict[str, dict[str, int]] = {
+    "claude": {"5h_tokens": 50_000_000, "7d_tokens": 500_000_000},
+    "gemini": {"5h_tokens": 50_000_000, "7d_tokens": 500_000_000},
+}
+
+
+def detect_claude_tier(home: pathlib.Path) -> str:
+    """Safely reads only non-secret subscription tier metadata from Claude credentials."""
+    cred = home / ".claude" / ".credentials.json"
+    if cred.exists():
+        try:
+            data = json.loads(cred.read_text(encoding="utf-8", errors="ignore"))
+            oa = data.get("claudeAiOauth") if isinstance(data, dict) else None
+            if isinstance(oa, dict):
+                sub = str(oa.get("subscriptionType") or "").strip().lower()
+                if sub:
+                    return sub.capitalize()
+        except Exception:
+            pass
+    return "Pro"
+
+
+def detect_openai_tier(home: pathlib.Path, latest_rl: dict[str, Any] | None = None) -> str:
+    """Safely detects OpenAI / Codex subscription tier (Plus, Pro, Team, API)."""
+    if isinstance(latest_rl, dict):
+        plan = str(latest_rl.get("plan_type") or "").strip().lower()
+        if plan:
+            return plan.capitalize()
+    auth = home / ".codex" / "auth.json"
+    if auth.exists():
+        try:
+            data = json.loads(auth.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                plan = str(data.get("plan_type") or data.get("plan") or "").strip().lower()
+                if plan:
+                    return plan.capitalize()
+                mode = str(data.get("auth_mode") or "").strip().lower()
+                if mode == "chatgpt":
+                    return "Plus"
+                if mode == "api_key" or data.get("OPENAI_API_KEY"):
+                    return "API"
+        except Exception:
+            pass
+    return "Plus"
+
+
+def detect_google_tier(home: pathlib.Path) -> str:
+    """Safely detects Google AI tier (Pro, Ultra, Workspace, API) from non-secret local metadata."""
+    g = home / ".gemini"
+    for p in (g / "settings.json", g / "antigravity" / "settings.json"):
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    for k in ("tier", "plan", "subscription", "subscriptionTier"):
+                        v = str(data.get(k) or "").strip().lower()
+                        if v:
+                            return v.capitalize()
+            except Exception:
+                pass
+    acct = g / "google_accounts.json"
+    if acct.exists():
+        try:
+            data = json.loads(acct.read_text(encoding="utf-8", errors="ignore"))
+            active = str(data.get("active") or "").strip().lower() if isinstance(data, dict) else ""
+            if active and "@" in active and not active.endswith("@gmail.com"):
+                return "Workspace"
+            if active:
+                return "Pro"
+        except Exception:
+            pass
+    if (g / "oauth_creds.json").exists():
+        return "Pro"
+    return "API"
+
+
+def detect_installed_providers(home: pathlib.Path) -> list[str]:
+    """Auto-detects AI CLI providers present on the user's machine."""
+    detected: list[str] = []
+    if (home / ".claude").exists():
+        detected.append("claude")
+    if (home / ".codex").exists():
+        detected.append("codex")
+    if (home / ".gemini").exists():
+        detected.append("gemini")
+    if (home / ".local" / "share" / "opencode").exists() or (home / ".opencode").exists():
+        detected.append("opencode")
+    if (home / ".copilot").exists() or (home / ".config" / "github-copilot").exists():
+        detected.append("copilot")
+    if (home / ".cursor" / "chats").exists() or (home / ".cursor" / "projects").exists():
+        detected.append("cursor")
+    if (home / ".aider.chat.history.md").exists() or (home / ".aider").exists():
+        detected.append("aider")
+    return detected
+
+
+def normalize_model_family(agent: str, raw_model: str) -> str:
+    """Maps a raw model identifier into a clean subscription model family name."""
+    m = (raw_model or "").strip().lower()
+    if not m or m == "<synthetic>":
+        return "Other"
+
+    if agent == "claude":
+        if "opus" in m:
+            return "Opus"
+        if "sonnet" in m:
+            return "Sonnet"
+        if "haiku" in m:
+            return "Haiku"
+        return "Other"
+
+    if agent == "codex":
+        if "astra" in m:
+            return "Astra"
+        if "sol" in m:
+            return "Sol"
+        if "terra" in m:
+            return "Terra"
+        if "luna" in m:
+            return "Luna"
+        return "Other"
+
+    if agent == "gemini":
+        if "opus" in m:
+            return "Opus"
+        if "sonnet" in m:
+            return "Sonnet"
+        if "neon" in m:
+            return "Neon"
+        if "carbon" in m:
+            return "Carbon"
+        if "hydrogen" in m:
+            return "Hydrogen"
+        if "flash" in m:
+            return "Flash"
+        if "pro" in m:
+            return "Pro"
+        return "Other"
+
+    return "Other"
+
+
+@dataclass
+class TokenEvent:
+    timestamp: float  # Unix epoch seconds (UTC)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_tokens: int = 0
+    total_tokens: int = 0
+    model: str = ""
+
+
+@dataclass
+class AgentSummary:
+    agent: str
+    display_name: str
+    accent_color: str
+    tier: str = ""
+    logo_kind: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_tokens: int = 0
+    total_tokens: int = 0
+    sessions_count: int = 0
+    last_activity: float | None = None
+    top_model: str = ""
+    # Separate 5h and Weekly (7d) tracking
+    window_5h_tokens: int = 0
+    window_7d_tokens: int = 0
+    limit_5h_pct: float | None = None
+    avail_5h_pct: float | None = None
+    limit_5h_is_live: bool = False
+    limit_5h_resets_at: float | None = None
+    limit_7d_pct: float | None = None
+    avail_7d_pct: float | None = None
+    limit_7d_is_live: bool = False
+    limit_7d_resets_at: float | None = None
+    # Ordered model family -> tokens in selected timeframe
+    model_usage: dict[str, int] = field(default_factory=dict)
+    # Local date ("YYYY-MM-DD") -> total tokens (for stacked bar chart & 3-month heatmap)
+    daily_tokens: dict[str, int] = field(default_factory=dict)
+    source_note: str = ""
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e12:
+            ts /= 1000.0
+        return ts
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _timeframe_cutoff(timeframe: str, now_local: datetime | None = None) -> float | None:
+    if timeframe == "all":
+        return None
+    now_local = now_local or datetime.now().astimezone()
+    if timeframe == "5h":
+        return (now_local - timedelta(hours=5)).timestamp()
+    if timeframe == "today":
+        start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return start.timestamp()
+    if timeframe == "7d":
+        return (now_local - timedelta(days=7)).timestamp()
+    if timeframe == "30d":
+        return (now_local - timedelta(days=30)).timestamp()
+    return None
+
+
+def format_tokens(count: int) -> str:
+    n = int(count or 0)
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def format_relative_time(ts: float | None) -> str:
+    if not ts:
+        return "No activity"
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return "just now"
+    if diff < 3600:
+        return f"{diff // 60}m ago"
+    if diff < 86400:
+        return f"{diff // 3600}h ago"
+    return f"{diff // 86400}d ago"
+
+
+def format_reset_countdown(resets_at: float | None) -> str:
+    if not resets_at:
+        return ""
+    diff = int(resets_at - time.time())
+    if diff <= 0:
+        return "now"
+    days = diff // 86400
+    hours = (diff % 86400) // 3600
+    mins = (diff % 3600) // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{max(1, mins)}m"
+
+
+def format_reset_time_and_eta(resets_at: float | None, include_date: bool = False) -> str:
+    """Formats a reset timestamp as local clock time + minutes/duration remaining."""
+    if not resets_at:
+        return "—"
+    dt = datetime.fromtimestamp(resets_at).astimezone()
+    eta = format_reset_countdown(resets_at)
+    clock = dt.strftime("%b %d %H:%M") if include_date else dt.strftime("%H:%M")
+    return f"{clock} ({eta})"
+
+
+def _day_key(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
+
+
+def _init_model_usage(agent: str) -> dict[str, int]:
+    return {name: 0 for name in CANONICAL_MODELS.get(agent, ())}
+
+
+class _FileCache:
+    """Caches parsed results keyed by (path, mtime_ns, size)."""
+
+    def __init__(self) -> None:
+        self._store: dict[str, tuple[int, int, Any]] = {}
+
+    def get(self, path: pathlib.Path) -> tuple[bool, Any]:
+        try:
+            st = path.stat()
+        except OSError:
+            return False, None
+        key = str(path)
+        entry = self._store.get(key)
+        if entry and entry[0] == st.st_mtime_ns and entry[1] == st.st_size:
+            return True, entry[2]
+        return False, None
+
+    def put(self, path: pathlib.Path, value: Any) -> None:
+        try:
+            st = path.stat()
+            self._store[str(path)] = (st.st_mtime_ns, st.st_size, value)
+        except OSError:
+            pass
+
+    def prune(self, valid_keys: set[str]) -> None:
+        stale = [k for k in self._store if k not in valid_keys]
+        for k in stale:
+            del self._store[k]
+
+
+class UsageCollector:
+    """Collects and aggregates token usage across Claude, Codex, and Gemini CLIs."""
+
+    def __init__(
+        self,
+        home: pathlib.Path | None = None,
+        custom_limits: dict[str, dict[str, int]] | None = None,
+    ) -> None:
+        self.home = home or pathlib.Path.home()
+        self.custom_limits = custom_limits or {}
+        self._claude_cache = _FileCache()
+        self._codex_cache = _FileCache()
+        self._gemini_cache = _FileCache()
+
+    def _apply_custom_limits(self, summary: AgentSummary) -> None:
+        cfg = self.custom_limits.get(summary.agent)
+        if not isinstance(cfg, dict):
+            cfg = DEFAULT_CUSTOM_LIMITS.get(summary.agent, {})
+        cap_5h = int(cfg.get("5h_tokens") or 0)
+        cap_7d = int(cfg.get("7d_tokens") or 0)
+        if summary.limit_5h_pct is None and cap_5h > 0:
+            used = min(100.0, (summary.window_5h_tokens / cap_5h) * 100.0)
+            summary.limit_5h_pct = used
+            summary.avail_5h_pct = max(0.0, 100.0 - used)
+            summary.limit_5h_is_live = False
+        if summary.limit_7d_pct is None and cap_7d > 0:
+            used = min(100.0, (summary.window_7d_tokens / cap_7d) * 100.0)
+            summary.limit_7d_pct = used
+            summary.avail_7d_pct = max(0.0, 100.0 - used)
+            summary.limit_7d_is_live = False
+
+    def _add_model_tokens(self, usage_map: dict[str, int], agent: str, raw_model: str, tokens: int) -> None:
+        if tokens <= 0:
+            return
+        fam = normalize_model_family(agent, raw_model)
+        if fam in usage_map:
+            usage_map[fam] += tokens
+        else:
+            usage_map[fam] = usage_map.get(fam, 0) + tokens
+
+    # ------------------------------------------------------------------
+    # Claude Code (~/.claude/projects/**/*.jsonl)
+    # ------------------------------------------------------------------
+    def _parse_claude_file(self, path: pathlib.Path) -> list[TokenEvent]:
+        hit, cached = self._claude_cache.get(path)
+        if hit:
+            return cached
+
+        by_msg: dict[str, TokenEvent] = {}
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for idx, line in enumerate(f):
+                    if '"usage"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = obj.get("message")
+                    if not isinstance(msg, dict):
+                        continue
+                    usage = msg.get("usage")
+                    if not isinstance(usage, dict):
+                        continue
+
+                    ts = _parse_iso_timestamp(obj.get("timestamp"))
+                    if ts is None:
+                        ts = path.stat().st_mtime
+
+                    inp = int(usage.get("input_tokens") or 0)
+                    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+                    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+                    out = int(usage.get("output_tokens") or 0)
+                    cache_total = cache_create + cache_read
+                    total = inp + cache_total + out
+                    if total <= 0:
+                        continue
+
+                    model = str(msg.get("model") or "")
+                    dedup_key = (
+                        str(msg.get("id") or "")
+                        or str(obj.get("requestId") or "")
+                        or f"{path.name}:{idx}"
+                    )
+
+                    prev = by_msg.get(dedup_key)
+                    if prev is None or total >= prev.total_tokens:
+                        by_msg[dedup_key] = TokenEvent(
+                            timestamp=ts,
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cache_tokens=cache_total,
+                            total_tokens=total,
+                            model=model,
+                        )
+        except OSError:
+            pass
+
+        events = list(by_msg.values())
+        self._claude_cache.put(path, events)
+        return events
+
+    def collect_claude(
+        self, cutoff: float | None, cutoff_5h: float, cutoff_7d: float, cutoff_hist: float
+    ) -> AgentSummary:
+        summary = AgentSummary(
+            agent="claude",
+            display_name="Claude",
+            accent_color="#E07A5F",
+            tier=detect_claude_tier(self.home),
+            logo_kind="claude",
+            model_usage=_init_model_usage("claude"),
+            source_note="~/.claude/projects",
+        )
+        root = self.home / ".claude" / "projects"
+        if not root.exists():
+            return summary
+
+        valid_keys: set[str] = set()
+        raw_model_totals: dict[str, int] = {}
+        active_sessions = 0
+        oldest_5h: float | None = None
+        oldest_7d: float | None = None
+
+        for path in root.rglob("*.jsonl"):
+            valid_keys.add(str(path))
+            events = self._parse_claude_file(path)
+            file_matched = False
+            for ev in events:
+                if ev.timestamp >= cutoff_5h:
+                    summary.window_5h_tokens += ev.total_tokens
+                    if oldest_5h is None or ev.timestamp < oldest_5h:
+                        oldest_5h = ev.timestamp
+                if ev.timestamp >= cutoff_7d:
+                    summary.window_7d_tokens += ev.total_tokens
+                    if oldest_7d is None or ev.timestamp < oldest_7d:
+                        oldest_7d = ev.timestamp
+                if ev.timestamp >= cutoff_hist:
+                    dk = _day_key(ev.timestamp)
+                    summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
+                if summary.last_activity is None or ev.timestamp > summary.last_activity:
+                    summary.last_activity = ev.timestamp
+
+                if cutoff is not None and ev.timestamp < cutoff:
+                    continue
+                file_matched = True
+                summary.input_tokens += ev.input_tokens
+                summary.output_tokens += ev.output_tokens
+                summary.cache_tokens += ev.cache_tokens
+                summary.total_tokens += ev.total_tokens
+                self._add_model_tokens(summary.model_usage, "claude", ev.model, ev.total_tokens)
+                if ev.model:
+                    raw_model_totals[ev.model] = raw_model_totals.get(ev.model, 0) + ev.total_tokens
+            if file_matched:
+                active_sessions += 1
+
+        self._claude_cache.prune(valid_keys)
+        summary.sessions_count = active_sessions
+        if oldest_5h is not None:
+            summary.limit_5h_resets_at = oldest_5h + 5 * 3600
+        if oldest_7d is not None:
+            summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+        if raw_model_totals:
+            summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
+        self._apply_custom_limits(summary)
+        return summary
+
+    # ------------------------------------------------------------------
+    # Codex CLI (~/.codex/sessions/**/*.jsonl + ~/.codex/state_5.sqlite)
+    # ------------------------------------------------------------------
+    _UUID_RE = re.compile(
+        r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    )
+
+    def _extract_thread_id(self, path: pathlib.Path) -> str | None:
+        m = self._UUID_RE.findall(path.name)
+        return m[-1].lower() if m else None
+
+    def _parse_codex_rollout(
+        self, path: pathlib.Path
+    ) -> tuple[list[TokenEvent], dict[str, Any] | None]:
+        hit, cached = self._codex_cache.get(path)
+        if hit:
+            return cached
+
+        events: list[TokenEvent] = []
+        latest_rate_limits: dict[str, Any] | None = None
+        prev_totals: tuple[int, int, int, int] = (0, 0, 0, 0)
+        current_model = ""
+
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if (
+                        '"token_count"' not in line
+                        and '"turn_context"' not in line
+                        and '"token_usage_record"' not in line
+                    ):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    top_type = obj.get("type")
+                    payload = obj.get("payload")
+                    if not isinstance(payload, dict):
+                        continue
+
+                    if top_type in ("turn_context", "token_usage_record") and payload.get("model"):
+                        current_model = str(payload.get("model"))
+                        if top_type == "turn_context":
+                            continue
+
+                    ptype = payload.get("type")
+                    if ptype == "turn_context" and payload.get("model"):
+                        current_model = str(payload.get("model"))
+                        continue
+
+                    if ptype != "token_count":
+                        continue
+
+                    rl = payload.get("rate_limits")
+                    if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                        latest_rate_limits = rl
+
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
+                    tot = info.get("total_token_usage")
+                    if not isinstance(tot, dict):
+                        continue
+
+                    cur_in = int(tot.get("input_tokens") or 0)
+                    cur_cache = int(tot.get("cached_input_tokens") or 0)
+                    cur_out = int(tot.get("output_tokens") or 0)
+                    cur_total = int(tot.get("total_tokens") or (cur_in + cur_out))
+
+                    cur_tuple = (cur_in, cur_cache, cur_out, cur_total)
+                    if cur_tuple == prev_totals:
+                        continue
+
+                    d_in = max(0, cur_in - prev_totals[0])
+                    d_cache = max(0, cur_cache - prev_totals[1])
+                    d_out = max(0, cur_out - prev_totals[2])
+                    d_total = max(0, cur_total - prev_totals[3])
+                    prev_totals = cur_tuple
+
+                    if d_total <= 0:
+                        continue
+
+                    ts = _parse_iso_timestamp(obj.get("timestamp"))
+                    if ts is None:
+                        ts = path.stat().st_mtime
+
+                    non_cached_in = max(0, d_in - d_cache)
+                    events.append(
+                        TokenEvent(
+                            timestamp=ts,
+                            input_tokens=non_cached_in,
+                            output_tokens=d_out,
+                            cache_tokens=d_cache,
+                            total_tokens=d_total,
+                            model=current_model,
+                        )
+                    )
+        except OSError:
+            pass
+
+        result = (events, latest_rate_limits)
+        self._codex_cache.put(path, result)
+        return result
+
+    def collect_codex(
+        self, cutoff: float | None, cutoff_5h: float, cutoff_7d: float, cutoff_hist: float
+    ) -> AgentSummary:
+        summary = AgentSummary(
+            agent="codex",
+            display_name="OpenAI",
+            accent_color="#10A37F",
+            tier=detect_openai_tier(self.home),
+            logo_kind="openai",
+            model_usage=_init_model_usage("codex"),
+            source_note="~/.codex",
+        )
+        codex_dir = self.home / ".codex"
+        if not codex_dir.exists():
+            return summary
+
+        rollout_files: list[pathlib.Path] = []
+        for sub in ("sessions", "archived_sessions"):
+            d = codex_dir / sub
+            if d.exists():
+                rollout_files.extend(d.rglob("*.jsonl"))
+
+        seen_thread_ids: set[str] = set()
+        valid_keys: set[str] = set()
+        raw_model_totals: dict[str, int] = {}
+        active_sessions = 0
+        latest_rl: tuple[float, dict[str, Any]] | None = None
+
+        for path in rollout_files:
+            valid_keys.add(str(path))
+            tid = self._extract_thread_id(path)
+            if tid:
+                seen_thread_ids.add(tid)
+            events, rl = self._parse_codex_rollout(path)
+            if rl is not None:
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                if latest_rl is None or mtime > latest_rl[0]:
+                    latest_rl = (mtime, rl)
+
+            file_matched = False
+            for ev in events:
+                if ev.timestamp >= cutoff_5h:
+                    summary.window_5h_tokens += ev.total_tokens
+                if ev.timestamp >= cutoff_7d:
+                    summary.window_7d_tokens += ev.total_tokens
+                if ev.timestamp >= cutoff_hist:
+                    dk = _day_key(ev.timestamp)
+                    summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
+                if summary.last_activity is None or ev.timestamp > summary.last_activity:
+                    summary.last_activity = ev.timestamp
+
+                if cutoff is not None and ev.timestamp < cutoff:
+                    continue
+                file_matched = True
+                summary.input_tokens += ev.input_tokens
+                summary.output_tokens += ev.output_tokens
+                summary.cache_tokens += ev.cache_tokens
+                summary.total_tokens += ev.total_tokens
+                self._add_model_tokens(summary.model_usage, "codex", ev.model, ev.total_tokens)
+                if ev.model:
+                    raw_model_totals[ev.model] = raw_model_totals.get(ev.model, 0) + ev.total_tokens
+            if file_matched:
+                active_sessions += 1
+
+        self._codex_cache.prune(valid_keys)
+
+        # Merge historical threads from state_*.sqlite whose rollout JSONL is not on disk
+        sqlite_files = sorted(codex_dir.glob("state_*.sqlite"), reverse=True)
+        if sqlite_files:
+            db_path = sqlite_files[0]
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+                try:
+                    rows = con.execute(
+                        "SELECT id, updated_at, tokens_used, model FROM threads WHERE tokens_used > 0"
+                    ).fetchall()
+                finally:
+                    con.close()
+                for tid, updated_at, tokens_used, model in rows:
+                    if tid and str(tid).lower() in seen_thread_ids:
+                        continue
+                    ts = _parse_iso_timestamp(updated_at) or 0.0
+                    tok = int(tokens_used or 0)
+                    if tok <= 0:
+                        continue
+                    if ts >= cutoff_5h:
+                        summary.window_5h_tokens += tok
+                    if ts >= cutoff_7d:
+                        summary.window_7d_tokens += tok
+                    if ts >= cutoff_hist:
+                        dk = _day_key(ts)
+                        summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + tok
+                    if summary.last_activity is None or ts > summary.last_activity:
+                        summary.last_activity = ts
+
+                    if cutoff is not None and ts < cutoff:
+                        continue
+                    summary.total_tokens += tok
+                    active_sessions += 1
+                    m_str = str(model or "")
+                    self._add_model_tokens(summary.model_usage, "codex", m_str, tok)
+                    if m_str:
+                        raw_model_totals[m_str] = raw_model_totals.get(m_str, 0) + tok
+            except (sqlite3.Error, OSError):
+                pass
+
+        summary.sessions_count = active_sessions
+        if raw_model_totals:
+            summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
+
+        if latest_rl is not None:
+            rl_data = latest_rl[1]
+            summary.tier = detect_openai_tier(self.home, rl_data)
+            primary = rl_data.get("primary")
+            if isinstance(primary, dict) and primary.get("used_percent") is not None:
+                used5 = max(0.0, min(100.0, float(primary["used_percent"])))
+                summary.limit_5h_pct = used5
+                summary.avail_5h_pct = max(0.0, 100.0 - used5)
+                summary.limit_5h_is_live = True
+                summary.limit_5h_resets_at = _parse_iso_timestamp(primary.get("resets_at"))
+            secondary = rl_data.get("secondary")
+            if isinstance(secondary, dict) and secondary.get("used_percent") is not None:
+                used7 = max(0.0, min(100.0, float(secondary["used_percent"])))
+                summary.limit_7d_pct = used7
+                summary.avail_7d_pct = max(0.0, 100.0 - used7)
+                summary.limit_7d_is_live = True
+                summary.limit_7d_resets_at = _parse_iso_timestamp(secondary.get("resets_at"))
+
+        self._apply_custom_limits(summary)
+        return summary
+
+    # ------------------------------------------------------------------
+    # Gemini CLI (~/.gemini/tmp/*/chats/session-*.{json,jsonl})
+    # + Antigravity / agy (~/.gemini/antigravity*/brain/*/transcript.jsonl)
+    # ------------------------------------------------------------------
+    def _parse_gemini_chat_file(self, path: pathlib.Path) -> list[TokenEvent]:
+        hit, cached = self._gemini_cache.get(path)
+        if hit:
+            return cached
+
+        by_msg: dict[str, TokenEvent] = {}
+
+        def _ingest_message(m: dict[str, Any], fallback_key: str) -> None:
+            tokens = m.get("tokens")
+            if not isinstance(tokens, dict):
+                return
+            inp = int(tokens.get("input") or 0)
+            out = int(tokens.get("output") or 0)
+            cached_tok = int(tokens.get("cached") or 0)
+            thoughts = int(tokens.get("thoughts") or 0)
+            tool_tok = int(tokens.get("tool") or 0)
+            total = int(tokens.get("total") or (inp + out + cached_tok + thoughts + tool_tok))
+            if total <= 0:
+                return
+            ts = _parse_iso_timestamp(m.get("timestamp")) or path.stat().st_mtime
+            key = str(m.get("id") or fallback_key)
+            prev = by_msg.get(key)
+            if prev is None or total >= prev.total_tokens:
+                by_msg[key] = TokenEvent(
+                    timestamp=ts,
+                    input_tokens=inp,
+                    output_tokens=out + thoughts + tool_tok,
+                    cache_tokens=cached_tok,
+                    total_tokens=total,
+                    model=str(m.get("model") or ""),
+                )
+
+        try:
+            if path.suffix == ".json":
+                data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict) and isinstance(data.get("messages"), list):
+                    for idx, m in enumerate(data["messages"]):
+                        if isinstance(m, dict):
+                            _ingest_message(m, f"{path.name}:{idx}")
+            else:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for idx, line in enumerate(f):
+                        if '"tokens"' not in line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(obj, dict):
+                            if "tokens" in obj:
+                                _ingest_message(obj, f"{path.name}:{idx}")
+                            elif isinstance(obj.get("$set"), dict) and isinstance(
+                                obj["$set"].get("messages"), list
+                            ):
+                                for j, m in enumerate(obj["$set"]["messages"]):
+                                    if isinstance(m, dict):
+                                        _ingest_message(m, f"{path.name}:{idx}:{j}")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        events = list(by_msg.values())
+        self._gemini_cache.put(path, events)
+        return events
+
+    def _parse_antigravity_transcript(self, path: pathlib.Path) -> list[TokenEvent]:
+        hit, cached = self._gemini_cache.get(path)
+        if hit:
+            return cached
+
+        by_step: dict[str, TokenEvent] = {}
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for idx, line in enumerate(f):
+                    if '"input_tokens"' not in line and '"output_tokens"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if "input_tokens" not in obj and "output_tokens" not in obj:
+                        continue
+                    inp = int(obj.get("input_tokens") or 0)
+                    cache_read = int(obj.get("cache_read_tokens") or 0)
+                    out = int(obj.get("output_tokens") or 0)
+                    total = inp + cache_read + out
+                    if total <= 0:
+                        continue
+                    ts = _parse_iso_timestamp(obj.get("created_at")) or path.stat().st_mtime
+                    step_key = str(obj.get("step_index") if obj.get("step_index") is not None else idx)
+                    prev = by_step.get(step_key)
+                    if prev is None or total >= prev.total_tokens:
+                        by_step[step_key] = TokenEvent(
+                            timestamp=ts,
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cache_tokens=cache_read,
+                            total_tokens=total,
+                            model=str(obj.get("model") or ""),
+                        )
+        except OSError:
+            pass
+
+        events = list(by_step.values())
+        self._gemini_cache.put(path, events)
+        return events
+
+    def collect_gemini(
+        self, cutoff: float | None, cutoff_5h: float, cutoff_7d: float, cutoff_hist: float
+    ) -> AgentSummary:
+        summary = AgentSummary(
+            agent="gemini",
+            display_name="Google AI",
+            accent_color="#4C8BF5",
+            tier=detect_google_tier(self.home),
+            logo_kind="google",
+            model_usage=_init_model_usage("gemini"),
+            source_note="~/.gemini",
+        )
+        gemini_root = self.home / ".gemini"
+        if not gemini_root.exists():
+            return summary
+
+        valid_keys: set[str] = set()
+        raw_model_totals: dict[str, int] = {}
+        active_sessions = 0
+        oldest_5h: float | None = None
+        oldest_7d: float | None = None
+
+        def _ingest_events(events: list[TokenEvent]) -> bool:
+            nonlocal oldest_5h, oldest_7d
+            matched = False
+            for ev in events:
+                if ev.timestamp >= cutoff_5h:
+                    summary.window_5h_tokens += ev.total_tokens
+                    if oldest_5h is None or ev.timestamp < oldest_5h:
+                        oldest_5h = ev.timestamp
+                if ev.timestamp >= cutoff_7d:
+                    summary.window_7d_tokens += ev.total_tokens
+                    if oldest_7d is None or ev.timestamp < oldest_7d:
+                        oldest_7d = ev.timestamp
+                if ev.timestamp >= cutoff_hist:
+                    dk = _day_key(ev.timestamp)
+                    summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
+                if summary.last_activity is None or ev.timestamp > summary.last_activity:
+                    summary.last_activity = ev.timestamp
+
+                if cutoff is not None and ev.timestamp < cutoff:
+                    continue
+                matched = True
+                summary.input_tokens += ev.input_tokens
+                summary.output_tokens += ev.output_tokens
+                summary.cache_tokens += ev.cache_tokens
+                summary.total_tokens += ev.total_tokens
+                self._add_model_tokens(summary.model_usage, "gemini", ev.model, ev.total_tokens)
+                if ev.model:
+                    raw_model_totals[ev.model] = raw_model_totals.get(ev.model, 0) + ev.total_tokens
+            return matched
+
+        # 1) Gemini CLI chat sessions (~/.gemini/tmp/*/chats/session-*.{json,jsonl})
+        tmp_dir = gemini_root / "tmp"
+        if tmp_dir.exists():
+            for path in tmp_dir.rglob("session-*"):
+                if path.suffix not in (".json", ".jsonl") or not path.is_file():
+                    continue
+                valid_keys.add(str(path))
+                if _ingest_events(self._parse_gemini_chat_file(path)):
+                    active_sessions += 1
+
+        # 2) Antigravity / agy CLI transcripts (~/.gemini/antigravity*/brain/*/transcript.jsonl)
+        for sub in ("antigravity-cli", "antigravity"):
+            brain_dir = gemini_root / sub / "brain"
+            if not brain_dir.exists():
+                continue
+            for path in brain_dir.rglob("transcript.jsonl"):
+                if not path.is_file():
+                    continue
+                valid_keys.add(str(path))
+                if _ingest_events(self._parse_antigravity_transcript(path)):
+                    active_sessions += 1
+
+        self._gemini_cache.prune(valid_keys)
+        summary.sessions_count = active_sessions
+        if oldest_5h is not None:
+            summary.limit_5h_resets_at = oldest_5h + 5 * 3600
+        if oldest_7d is not None:
+            summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+        if raw_model_totals:
+            summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
+        self._apply_custom_limits(summary)
+        return summary
+
+    def _collect_generic_json_provider(
+        self,
+        agent: str,
+        display_name: str,
+        accent_color: str,
+        roots: list[pathlib.Path],
+        cutoff: float | None,
+        cutoff_5h: float,
+        cutoff_7d: float,
+    ) -> AgentSummary:
+        """Generic best-effort collector for additional CLI providers (OpenCode, Copilot, Cursor, Aider)."""
+        summary = AgentSummary(
+            agent=agent,
+            display_name=display_name,
+            accent_color=accent_color,
+            tier="CLI",
+            logo_kind=agent,
+            model_usage={},
+            source_note=str(roots[0]) if roots else "",
+        )
+        oldest_5h: float | None = None
+        oldest_7d: float | None = None
+        for root in roots:
+            if not root.exists():
+                continue
+            files = [root] if root.is_file() else list(root.rglob("*.jsonl")) + list(root.rglob("*.json"))
+            for path in files[:200]:
+                if not path.is_file():
+                    continue
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if path.suffix in (".jsonl", ".json"):
+                    try:
+                        text = path.read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    if "token" not in text.lower() and "usage" not in text.lower():
+                        continue
+                    for line in text.splitlines():
+                        if "token" not in line.lower():
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
+                        inp = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+                        out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+                        tot = int(usage.get("total_tokens") or (inp + out))
+                        if tot <= 0:
+                            continue
+                        ts = _parse_iso_timestamp(obj.get("timestamp") or obj.get("created_at")) or mtime
+                        if ts >= cutoff_5h:
+                            summary.window_5h_tokens += tot
+                            if oldest_5h is None or ts < oldest_5h:
+                                oldest_5h = ts
+                        if ts >= cutoff_7d:
+                            summary.window_7d_tokens += tot
+                            if oldest_7d is None or ts < oldest_7d:
+                                oldest_7d = ts
+                        if summary.last_activity is None or ts > summary.last_activity:
+                            summary.last_activity = ts
+                        if cutoff is not None and ts < cutoff:
+                            continue
+                        summary.input_tokens += inp
+                        summary.output_tokens += out
+                        summary.total_tokens += tot
+                        model_name = str(obj.get("model") or "Default")
+                        summary.model_usage[model_name] = summary.model_usage.get(model_name, 0) + tot
+        if oldest_5h is not None:
+            summary.limit_5h_resets_at = oldest_5h + 5 * 3600
+        if oldest_7d is not None:
+            summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+        self._apply_custom_limits(summary)
+        return summary
+
+    def collect_all(self, timeframe: str = "5h") -> list[AgentSummary]:
+        now_local = datetime.now().astimezone()
+        cutoff = _timeframe_cutoff(timeframe, now_local)
+        cutoff_5h = (now_local - timedelta(hours=5)).timestamp()
+        cutoff_7d = (now_local - timedelta(days=7)).timestamp()
+        cutoff_hist = (now_local - timedelta(days=375)).timestamp()
+
+        detected = detect_installed_providers(self.home)
+        results: list[AgentSummary] = []
+        for provider in detected:
+            if provider == "claude":
+                results.append(self.collect_claude(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+            elif provider == "codex":
+                results.append(self.collect_codex(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+            elif provider == "gemini":
+                results.append(self.collect_gemini(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+            elif provider == "opencode":
+                s = self._collect_generic_json_provider(
+                    "opencode",
+                    "OpenCode",
+                    "#8B5CF6",
+                    [self.home / ".local" / "share" / "opencode", self.home / ".opencode"],
+                    cutoff,
+                    cutoff_5h,
+                    cutoff_7d,
+                )
+                if s.window_7d_tokens > 0 or s.total_tokens > 0:
+                    results.append(s)
+            elif provider == "copilot":
+                s = self._collect_generic_json_provider(
+                    "copilot",
+                    "GitHub Copilot",
+                    "#6E40C9",
+                    [self.home / ".copilot", self.home / ".config" / "github-copilot"],
+                    cutoff,
+                    cutoff_5h,
+                    cutoff_7d,
+                )
+                if s.window_7d_tokens > 0 or s.total_tokens > 0:
+                    results.append(s)
+            elif provider == "cursor":
+                s = self._collect_generic_json_provider(
+                    "cursor",
+                    "Cursor",
+                    "#06B6D4",
+                    [self.home / ".cursor" / "chats", self.home / ".cursor" / "projects"],
+                    cutoff,
+                    cutoff_5h,
+                    cutoff_7d,
+                )
+                if s.window_7d_tokens > 0 or s.total_tokens > 0:
+                    results.append(s)
+            elif provider == "aider":
+                s = self._collect_generic_json_provider(
+                    "aider",
+                    "Aider",
+                    "#22C55E",
+                    [self.home / ".aider", self.home / ".aider.chat.history.md"],
+                    cutoff,
+                    cutoff_5h,
+                    cutoff_7d,
+                )
+                if s.window_7d_tokens > 0 or s.total_tokens > 0:
+                    results.append(s)
+        return results
