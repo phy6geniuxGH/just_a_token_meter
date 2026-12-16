@@ -2,6 +2,10 @@
 
 A lightweight, local-only, always-on-top desktop widget that tracks real-time CLI token usage across your installed AI coding agents — available as a **one-click standalone app** (Rust) or **zero-dependency Python widget** for **Windows, macOS, and Linux**.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="Token Meter live demo" width="320" />
+</p>
+
 > **Important Prerequisite:** Before running Token Meter, make sure you have **installed and used at least one supported AI provider CLI** (such as Claude Code, OpenAI Codex CLI, Gemini CLI / Antigravity, OpenCode, GitHub Copilot CLI, Cursor, or Aider). Token Meter reads local CLI session logs—if no AI CLI has been installed or used yet, the dashboard will appear empty.
 
 ---

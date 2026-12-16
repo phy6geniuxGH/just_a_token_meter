@@ -5,8 +5,15 @@ __pycache__/
 .venv/
 venv/
 
-# User-local runtime config
+# User-local runtime config & raw recordings
 config.json
+*.mp4
+
+# Local agent instructions & session logs (kept local only)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+agents/
 
 # Rust build artifacts
 rust/target/
