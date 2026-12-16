@@ -39,8 +39,8 @@ CANONICAL_MODELS: dict[str, tuple[str, ...]] = {
 }
 
 DEFAULT_CUSTOM_LIMITS: dict[str, dict[str, int]] = {
-    "claude": {"5h_tokens": 50_000_000, "7d_tokens": 500_000_000},
-    "gemini": {"5h_tokens": 50_000_000, "7d_tokens": 500_000_000},
+    "claude": {"5h_tokens": 110_000_000, "7d_tokens": 700_000_000},
+    "gemini": {"5h_tokens": 75_000_000, "7d_tokens": 350_000_000},
 }
 
 
@@ -359,8 +359,47 @@ class UsageCollector:
         self.home = home or pathlib.Path.home()
         self.custom_limits = custom_limits or {}
         self._claude_cache = _FileCache()
+        self._claude_meta_cache = _FileCache()
         self._codex_cache = _FileCache()
         self._gemini_cache = _FileCache()
+
+    def _get_caps(self, agent: str) -> tuple[int, int]:
+        cfg = self.custom_limits.get(agent)
+        if not isinstance(cfg, dict):
+            cfg = DEFAULT_CUSTOM_LIMITS.get(agent, {})
+        return int(cfg.get("5h_tokens") or 0), int(cfg.get("7d_tokens") or 0)
+
+    def _read_claude_cached_utilization(self) -> dict[str, Any] | None:
+        """Safely reads only non-secret quota utilization & reset times from ~/.claude.json."""
+        path = self.home / ".claude.json"
+        if not path.exists():
+            return None
+        hit, cached = self._claude_meta_cache.get(path)
+        if hit:
+            return cached
+        result: dict[str, Any] | None = None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            cuu = data.get("cachedUsageUtilization") if isinstance(data, dict) else None
+            util = cuu.get("utilization") if isinstance(cuu, dict) else None
+            if isinstance(util, dict):
+                fetched_ts = _parse_iso_timestamp(cuu.get("fetchedAtMs")) or 0.0
+                out: dict[str, Any] = {"fetched_ts": fetched_ts}
+                for key in ("five_hour", "seven_day"):
+                    w = util.get(key)
+                    if isinstance(w, dict):
+                        pct = w.get("utilization_precise")
+                        if pct is None:
+                            pct = w.get("utilization")
+                        out[key] = {
+                            "pct": float(pct) if pct is not None else None,
+                            "resets_at": _parse_iso_timestamp(w.get("resets_at")),
+                        }
+                result = out
+        except Exception:
+            result = None
+        self._claude_meta_cache.put(path, result)
+        return result
 
     def _apply_custom_limits(self, summary: AgentSummary) -> None:
         cfg = self.custom_limits.get(summary.agent)
@@ -471,6 +510,11 @@ class UsageCollector:
         active_sessions = 0
         oldest_5h: float | None = None
         oldest_7d: float | None = None
+        now_ts = time.time()
+        cached_util = self._read_claude_cached_utilization()
+        fetched_ts = float(cached_util.get("fetched_ts") or 0.0) if cached_util else 0.0
+        delta_5h_after_cache = 0
+        delta_7d_after_cache = 0
 
         for path in root.rglob("*.jsonl"):
             valid_keys.add(str(path))
@@ -479,10 +523,14 @@ class UsageCollector:
             for ev in events:
                 if ev.timestamp >= cutoff_5h:
                     summary.window_5h_tokens += ev.total_tokens
+                    if fetched_ts > 0.0 and ev.timestamp > fetched_ts:
+                        delta_5h_after_cache += ev.total_tokens
                     if oldest_5h is None or ev.timestamp < oldest_5h:
                         oldest_5h = ev.timestamp
                 if ev.timestamp >= cutoff_7d:
                     summary.window_7d_tokens += ev.total_tokens
+                    if fetched_ts > 0.0 and ev.timestamp > fetched_ts:
+                        delta_7d_after_cache += ev.total_tokens
                     if oldest_7d is None or ev.timestamp < oldest_7d:
                         oldest_7d = ev.timestamp
                 if ev.timestamp >= cutoff_hist:
@@ -510,6 +558,45 @@ class UsageCollector:
             summary.limit_5h_resets_at = oldest_5h + 5 * 3600
         if oldest_7d is not None:
             summary.limit_7d_resets_at = oldest_7d + 7 * 86400
+
+        # Merge cached server utilization & exact reset timestamps from ~/.claude.json
+        cap_5h, cap_7d = self._get_caps("claude")
+        if cached_util:
+            w5 = cached_util.get("five_hour")
+            if isinstance(w5, dict):
+                r5 = w5.get("resets_at")
+                if r5 and r5 > now_ts:
+                    summary.limit_5h_resets_at = r5
+                    pct5 = w5.get("pct")
+                    if pct5 is not None:
+                        if delta_5h_after_cache == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
+                            used5 = max(0.0, min(100.0, float(pct5)))
+                            summary.limit_5h_pct = used5
+                            summary.avail_5h_pct = max(0.0, 100.0 - used5)
+                            summary.limit_5h_is_live = True
+                        elif cap_5h > 0:
+                            used5 = max(0.0, min(100.0, float(pct5) + (delta_5h_after_cache / cap_5h) * 100.0))
+                            summary.limit_5h_pct = used5
+                            summary.avail_5h_pct = max(0.0, 100.0 - used5)
+                            summary.limit_5h_is_live = False
+            w7 = cached_util.get("seven_day")
+            if isinstance(w7, dict):
+                r7 = w7.get("resets_at")
+                if r7 and r7 > now_ts:
+                    summary.limit_7d_resets_at = r7
+                    pct7 = w7.get("pct")
+                    if pct7 is not None:
+                        if delta_7d_after_cache == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
+                            used7 = max(0.0, min(100.0, float(pct7)))
+                            summary.limit_7d_pct = used7
+                            summary.avail_7d_pct = max(0.0, 100.0 - used7)
+                            summary.limit_7d_is_live = True
+                        elif cap_7d > 0:
+                            used7 = max(0.0, min(100.0, float(pct7) + (delta_7d_after_cache / cap_7d) * 100.0))
+                            summary.limit_7d_pct = used7
+                            summary.avail_7d_pct = max(0.0, 100.0 - used7)
+                            summary.limit_7d_is_live = False
+
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
         self._apply_custom_limits(summary)

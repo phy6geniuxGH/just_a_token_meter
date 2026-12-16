@@ -803,7 +803,12 @@ impl eframe::App for TokenMeterApp {
                             self.show_models = !self.show_models;
                         }
                         ui.menu_button("CAP▾", |ui| {
-                            ui.label(RichText::new("Caps in Millions (0 = hide %)").size(10.0));
+                            ui.label(RichText::new("Caps in Millions (0 = hide %)").strong().size(10.0));
+                            ui.label(
+                                RichText::new("OpenAI syncs live; Claude & Google AI estimate from caps.")
+                                    .size(9.0)
+                                    .color(text_muted),
+                            );
                             ui.horizontal(|ui| {
                                 ui.label("Claude 5h/Wk:");
                                 ui.add(egui::DragValue::new(&mut self.caps.claude_5h_m).speed(5.0));
@@ -814,10 +819,17 @@ impl eframe::App for TokenMeterApp {
                                 ui.add(egui::DragValue::new(&mut self.caps.google_5h_m).speed(5.0));
                                 ui.add(egui::DragValue::new(&mut self.caps.google_7d_m).speed(25.0));
                             });
-                            if ui.button("Apply").clicked() {
-                                self.trigger_refresh();
-                                ui.close_menu();
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Apply").clicked() {
+                                    self.trigger_refresh();
+                                    ui.close_menu();
+                                }
+                                if ui.button("Defaults").clicked() {
+                                    self.caps = CustomCaps::default();
+                                    self.trigger_refresh();
+                                    ui.close_menu();
+                                }
+                            });
                         });
                         ui.menu_button("THM▾", |ui| {
                             for m in [
