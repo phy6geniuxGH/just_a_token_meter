@@ -76,7 +76,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.7.1"
+APP_VERSION = "0.1.8.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -1237,6 +1237,16 @@ class TokenMeterApp:
         if self._banner_level == "critical":
             self.status_banner_lbl.config(fg=flash_col)
 
+        # Gentle pulsing visual cue for opt-in new release notifications (header + footer)
+        if self._available_update_tag:
+            upd_t = 0.5 + 0.5 * math.sin(self._eye_tick_count * 0.22)
+            upd_bg = blend_hex("#14532D", "#15803D", upd_t)
+            upd_fg = blend_hex("#86EFAC", "#F0FDF4", upd_t)
+            if self.header_update_pill.winfo_ismapped():
+                self.header_update_pill.config(bg=upd_bg, fg=upd_fg)
+            if self.update_badge.winfo_ismapped():
+                self.update_badge.config(bg=upd_bg, fg=upd_fg)
+
         self.root.after(70, self._tick_eye_and_gauge)
 
     def _draw_top_strip(self, override_color: str | None = None) -> None:
@@ -1329,6 +1339,24 @@ class TokenMeterApp:
         self.live_lbl.bind("<Button-1>", lambda _e: self._cycle_refresh_rate())
         self.live_lbl.pack(side="left")
         attach_tooltip(self.live_lbl, "Auto-refresh interval (click to cycle: 2s / 3s / 5s / 10s)")
+
+        # Opt-in new release visual cue pill in header (visible in both Full and Compact modes!)
+        self.header_update_pill = tk.Label(
+            self.header,
+            text="⬆ NEW",
+            bg="#14532D",
+            fg="#86EFAC",
+            font=("Segoe UI Semibold", 7),
+            padx=4,
+            pady=0,
+            cursor="hand2",
+        )
+        self.header_update_pill.bind(
+            "<Button-1>", lambda _e: webbrowser.open(self._available_update_url or RELEASES_PAGE_URL)
+        )
+        self._header_update_tip = attach_tooltip(
+            self.header_update_pill, "New version available! Click to open GitHub Releases"
+        )
 
         self.ctrl_frame = tk.Frame(self.header, bg=self.palette.bg_root)
         self.ctrl_frame.pack(side="right")
@@ -1626,6 +1654,10 @@ class TokenMeterApp:
         self.menu.add_command(
             label=f"Check for Updates (v{APP_VERSION})…",
             command=lambda: self._trigger_update_check(silent=False),
+        )
+        self.menu.add_command(
+            label="Copy Sync Diagnostics (Redacted)",
+            command=self._copy_sync_diagnostics,
         )
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self._quit)
@@ -2763,20 +2795,35 @@ class TokenMeterApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _copy_sync_diagnostics(self) -> None:
+        try:
+            report = self.collector.build_sync_diagnostics()
+            self.root.clipboard_clear()
+            self.root.clipboard_append(report)
+            self.status_lbl.config(text="Diagnostics copied")
+        except Exception:
+            self.status_lbl.config(text="Copy failed")
+
     def _on_update_result(self, payload: Any) -> None:
         tag, url, silent = payload
         if tag and _parse_version_tuple(tag) > _parse_version_tuple(APP_VERSION):
             self._available_update_tag = tag
             self._available_update_url = url or RELEASES_PAGE_URL
+            tip = f"New version {tag} available (current v{APP_VERSION}) · Click to download"
             self.update_badge.config(text=f"⬆ {tag}")
-            self._update_badge_tip.text = (
-                f"New version {tag} available (current v{APP_VERSION}) · Click to download"
-            )
+            self._update_badge_tip.text = tip
+            self.header_update_pill.config(text="⬆ NEW")
+            self._header_update_tip.text = tip
+            if not self.header_update_pill.winfo_ismapped():
+                self.header_update_pill.pack(side="left", padx=(2, 0))
             if not self.update_badge.winfo_ismapped():
                 self.update_badge.pack(side="left", padx=(6, 0))
             if not silent:
                 self.status_lbl.config(text=f"Update {tag} ready")
         else:
+            self._available_update_tag = None
+            if self.header_update_pill.winfo_ismapped():
+                self.header_update_pill.pack_forget()
             if self.update_badge.winfo_ismapped():
                 self.update_badge.pack_forget()
             if not silent:

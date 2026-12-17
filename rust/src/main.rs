@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.7.1";
+const APP_VERSION: &str = "0.1.8.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -893,11 +893,17 @@ impl eframe::App for TokenMeterApp {
                 && (s.avail_5h_pct.map_or(false, |a| a < 20.0)
                     || s.avail_7d_pct.map_or(false, |a| a < 20.0))
         });
-        if self.theme_mode == ThemeMode::Animated || has_critical {
+        if self.theme_mode == ThemeMode::Animated || has_critical || self.available_update.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        let upd_t = 0.5 + 0.5 * (self.start_time.elapsed().as_secs_f32() * 3.0).sin();
+        let upd_col = blend_color(
+            Color32::from_rgb(74, 222, 128),
+            Color32::from_rgb(240, 253, 244),
+            upd_t,
+        );
         let flash_t = 0.5 + 0.5 * (self.start_time.elapsed().as_secs_f32() * 6.0).sin();
         let flash_red = if self.colorblind {
             blend_color(Color32::from_rgb(110, 44, 0), Color32::from_rgb(213, 94, 0), flash_t)
@@ -931,6 +937,16 @@ impl eframe::App for TokenMeterApp {
                             .size(10.0)
                             .color(Color32::from_rgb(34, 197, 94)),
                     );
+                    if let Some((tag, url)) = &self.available_update {
+                        ui.hyperlink_to(
+                            RichText::new("⬆ NEW")
+                                .strong()
+                                .size(9.5)
+                                .color(upd_col),
+                            url,
+                        )
+                        .on_hover_text(format!("New version {} available — click to download", tag));
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Close Token Meter").clicked() {
