@@ -40,6 +40,7 @@ from collectors import (
     format_tokens,
 )
 from icons import draw_provider_logo
+from tray import SystemTrayIcon
 from themes import (
     ANIMATION_STYLE_LABELS,
     ANIMATION_STYLES,
@@ -75,7 +76,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.6.0"
+APP_VERSION = "0.1.7.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -1007,6 +1008,16 @@ class TokenMeterApp:
             self._trigger_update_check(silent=True)
         self._sync_animation_loop()
         self.root.after(70, self._tick_eye_and_gauge)
+
+        # Windows hidden notification-area tray icon for instant bring-to-front
+        self._tray = SystemTrayIcon(
+            tooltip=f"Just a Token Meter v{APP_VERSION} — Click to show",
+            on_show=lambda: self._result_queue.put(("__tray_show__", None, None)),
+            on_toggle_compact=lambda: self._result_queue.put(("__tray_compact__", None, None)),
+            on_refresh=lambda: self._result_queue.put(("__tray_refresh__", None, None)),
+            on_quit=lambda: self._result_queue.put(("__tray_quit__", None, None)),
+        )
+        self._tray.start()
 
     def _bind_drag(self, widget: tk.Widget) -> None:
         widget.bind("<Button-1>", self._start_drag)
@@ -2639,10 +2650,26 @@ class TokenMeterApp:
         save_config(self.cfg)
         self.root.attributes("-alpha", OPACITY_STEPS[self.opacity_idx])
 
+    def _bring_to_front(self) -> None:
+        """Raises the widget above all other windows (even when PIN is off)."""
+        try:
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+            self.root.focus_force()
+            if not self.always_on_top:
+                self.root.after(250, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+
     def _quit(self) -> None:
         self.cfg["x"] = self.root.winfo_x()
         self.cfg["y"] = self.root.winfo_y()
         save_config(self.cfg)
+        try:
+            self._tray.stop()
+        except Exception:
+            pass
         self.root.destroy()
 
     def _arm_refresh_timer(self) -> None:
@@ -2751,6 +2778,16 @@ class TokenMeterApp:
                     self.trigger_refresh()
                 elif tf == "__update_done__":
                     self._on_update_result(summaries)
+                elif tf == "__tray_show__":
+                    self._bring_to_front()
+                elif tf == "__tray_compact__":
+                    self._toggle_compact()
+                    self._bring_to_front()
+                elif tf == "__tray_refresh__":
+                    self.trigger_refresh()
+                elif tf == "__tray_quit__":
+                    self._quit()
+                    return
                 elif err is not None:
                     self._on_data_error(err)
                 elif summaries is not None:
