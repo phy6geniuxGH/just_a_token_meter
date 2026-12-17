@@ -20,6 +20,8 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import urllib.request
+import webbrowser
 from datetime import datetime
 from tkinter import colorchooser
 from typing import Any
@@ -73,6 +75,37 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
+APP_VERSION = "0.1.5.0"
+RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
+RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
+
+
+def _parse_version_tuple(tag: str) -> tuple[int, ...]:
+    nums: list[int] = []
+    for part in str(tag or "").strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if digits:
+            nums.append(int(digits))
+    return tuple(nums)
+
+
+def check_latest_release() -> tuple[str | None, str | None]:
+    """Opt-in read-only check against GitHub public Releases API. Returns (tag, html_url)."""
+    try:
+        req = urllib.request.Request(
+            RELEASES_API_URL,
+            headers={"Accept": "application/vnd.github+json", "User-Agent": f"JustATokenMeter/{APP_VERSION}"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(data, dict):
+            tag = str(data.get("tag_name") or "").strip()
+            url = str(data.get("html_url") or RELEASES_PAGE_URL).strip()
+            if tag:
+                return tag, url
+    except Exception:
+        pass
+    return None, None
 
 LIVE_DOT_ON = "#22C55E"
 WARN_AMBER = "#F59E0B"
@@ -102,6 +135,7 @@ def load_config() -> dict[str, Any]:
         "limits_initialized": True,
         "limits_version": 2,
         "live_cli_sync": False,
+        "check_updates": False,
         "hidden_providers": [],
         "theme": default_theme_config(),
     }
@@ -837,8 +871,12 @@ class TokenMeterApp:
         self.show_models: bool = bool(self.cfg["show_models"])
         self.show_charts: bool = bool(self.cfg.get("show_charts", True))
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
+        self.check_updates_enabled: bool = bool(self.cfg.get("check_updates", False))
         self._cli_sync_running: bool = False
         self._cli_sync_job: str | None = None
+        self._update_checking: bool = False
+        self._available_update_tag: str | None = None
+        self._available_update_url: str = RELEASES_PAGE_URL
         self.opacity_idx: int = int(self.cfg["opacity_idx"])
         self.refresh_ms: int = int(self.cfg["refresh_ms"])
         self.hidden_providers: set[str] = set(self.cfg.get("hidden_providers") or [])
@@ -921,6 +959,8 @@ class TokenMeterApp:
         if self.live_cli_sync:
             self._trigger_live_cli_sync()
             self._arm_cli_sync_timer()
+        if self.check_updates_enabled:
+            self._trigger_update_check(silent=True)
         self._sync_animation_loop()
         self.root.after(70, self._tick_eye_and_gauge)
 
@@ -1398,6 +1438,23 @@ class TokenMeterApp:
         )
         self.grand_total_lbl.pack(side="left")
 
+        self.update_badge = tk.Label(
+            self.footer,
+            text="",
+            bg="#14532D",
+            fg="#86EFAC",
+            font=("Segoe UI Semibold", 7),
+            padx=5,
+            pady=1,
+            cursor="hand2",
+        )
+        self.update_badge.bind(
+            "<Button-1>", lambda _e: webbrowser.open(self._available_update_url or RELEASES_PAGE_URL)
+        )
+        self._update_badge_tip = attach_tooltip(
+            self.update_badge, "New version available! Click to open GitHub Releases"
+        )
+
         # Bottom-right dynamic resize grip (always visible in pinned footer!)
         self.resize_grip = tk.Canvas(
             self.footer,
@@ -1459,6 +1516,10 @@ class TokenMeterApp:
         self.menu.add_command(label="Toggle Always on Top", command=self._toggle_pin)
         self.menu.add_command(label="Cycle Opacity", command=self._cycle_opacity)
         self.menu.add_command(label="Refresh Now", command=self.trigger_refresh)
+        self.menu.add_command(
+            label=f"Check for Updates (v{APP_VERSION})…",
+            command=lambda: self._trigger_update_check(silent=False),
+        )
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self._quit)
 
@@ -2379,7 +2440,7 @@ class TokenMeterApp:
         ).pack(side="left", padx=4)
 
         sync_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
-        sync_row.grid(row=6, column=0, columnspan=5, sticky="ew", padx=10, pady=(2, 10))
+        sync_row.grid(row=6, column=0, columnspan=5, sticky="ew", padx=10, pady=(2, 4))
         sync_var = tk.BooleanVar(value=self.live_cli_sync)
 
         def _toggle_cli_sync() -> None:
@@ -2415,6 +2476,43 @@ class TokenMeterApp:
             command=lambda: (self._trigger_live_cli_sync(), self._close_dropdowns()),
             bg=self.palette.bg_pill_active,
             fg=self.palette.text_primary,
+            relief="flat",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        ).pack(side="right")
+
+        upd_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
+        upd_row.grid(row=7, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
+        upd_var = tk.BooleanVar(value=self.check_updates_enabled)
+
+        def _toggle_upd() -> None:
+            self.check_updates_enabled = bool(upd_var.get())
+            self.cfg["check_updates"] = self.check_updates_enabled
+            save_config(self.cfg)
+            if self.check_updates_enabled:
+                self._trigger_update_check(silent=True)
+
+        tk.Checkbutton(
+            upd_row,
+            text=f"Auto Check Updates (v{APP_VERSION})",
+            variable=upd_var,
+            command=_toggle_upd,
+            bg=self.palette.bg_card,
+            fg=self.palette.text_primary,
+            selectcolor=self.palette.bg_root,
+            activebackground=self.palette.bg_card,
+            activeforeground=self.palette.text_primary,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            upd_row,
+            text="Check Now",
+            command=lambda: (self._trigger_update_check(silent=False), self._close_dropdowns()),
+            bg=self.palette.bg_pill,
+            fg=self.palette.text_secondary,
             relief="flat",
             font=("Segoe UI", 8),
             padx=8,
@@ -2505,6 +2603,8 @@ class TokenMeterApp:
         if self.live_cli_sync:
             self._trigger_live_cli_sync()
             self._arm_cli_sync_timer()
+        if self.check_updates_enabled:
+            self._trigger_update_check(silent=True)
 
     def _trigger_live_cli_sync(self) -> None:
         if self._cli_sync_running:
@@ -2521,12 +2621,51 @@ class TokenMeterApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _trigger_update_check(self, silent: bool = False) -> None:
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if not silent:
+            self.status_lbl.config(text="Checking updates…")
+
+        def _worker() -> None:
+            try:
+                tag, url = check_latest_release()
+                self._result_queue.put(("__update_done__", (tag, url, silent), None))
+            finally:
+                self._update_checking = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_result(self, payload: Any) -> None:
+        tag, url, silent = payload
+        if tag and _parse_version_tuple(tag) > _parse_version_tuple(APP_VERSION):
+            self._available_update_tag = tag
+            self._available_update_url = url or RELEASES_PAGE_URL
+            self.update_badge.config(text=f"⬆ {tag}")
+            self._update_badge_tip.text = (
+                f"New version {tag} available (current v{APP_VERSION}) · Click to download"
+            )
+            if not self.update_badge.winfo_ismapped():
+                self.update_badge.pack(side="left", padx=(6, 0))
+            if not silent:
+                self.status_lbl.config(text=f"Update {tag} ready")
+        else:
+            if self.update_badge.winfo_ismapped():
+                self.update_badge.pack_forget()
+            if not silent:
+                self.status_lbl.config(
+                    text=f"Up to date (v{APP_VERSION})" if tag else "Update check offline"
+                )
+
     def _poll_queue(self) -> None:
         try:
             while True:
                 tf, summaries, err = self._result_queue.get_nowait()
                 if tf == "__cli_sync_done__":
                     self.trigger_refresh()
+                elif tf == "__update_done__":
+                    self._on_update_result(summaries)
                 elif err is not None:
                     self._on_data_error(err)
                 elif summaries is not None:

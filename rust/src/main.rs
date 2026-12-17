@@ -9,9 +9,50 @@ use collectors::{
 };
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const APP_VERSION: &str = "0.1.5.0";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
+const RELEASES_PAGE_URL: &str =
+    "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest";
+
+fn parse_version_tuple(tag: &str) -> Vec<u32> {
+    tag.trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .filter_map(|p| {
+            let d: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
+            d.parse::<u32>().ok()
+        })
+        .collect()
+}
+
+fn check_latest_release() -> Option<(String, String)> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "6", "-H", "Accept: application/vnd.github+json", RELEASES_API_URL]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let tag = v.get("tag_name").and_then(serde_json::Value::as_str)?.trim().to_string();
+    let url = v
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(RELEASES_PAGE_URL)
+        .to_string();
+    if tag.is_empty() { None } else { Some((tag, url)) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ThemeMode {
@@ -89,6 +130,9 @@ struct TokenMeterApp {
     live_cli_quotas: LiveQuotaMap,
     cli_sync_rx: Option<Receiver<LiveQuotaMap>>,
     last_cli_sync: Instant,
+    update_rx: Option<Receiver<Option<(String, String)>>>,
+    available_update: Option<(String, String)>,
+    update_status: String,
     start_time: Instant,
 }
 
@@ -118,6 +162,9 @@ impl TokenMeterApp {
             live_cli_quotas: HashMap::new(),
             cli_sync_rx: None,
             last_cli_sync: Instant::now() - Duration::from_secs(600),
+            update_rx: None,
+            available_update: None,
+            update_status: String::new(),
             start_time: Instant::now(),
         };
         app.trigger_refresh();
@@ -150,6 +197,18 @@ impl TokenMeterApp {
         thread::spawn(move || {
             let synced = sync_live_cli_quotas();
             let _ = tx.send(synced);
+        });
+    }
+
+    fn trigger_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_status = "Checking…".into();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(check_latest_release());
         });
     }
 
@@ -752,6 +811,22 @@ fn hsv_to_color32(h: f32, s: f32, v: f32) -> Color32 {
 
 impl eframe::App for TokenMeterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_rx = None;
+                if let Some((tag, url)) = res {
+                    if parse_version_tuple(&tag) > parse_version_tuple(APP_VERSION) {
+                        self.available_update = Some((tag.clone(), url));
+                        self.update_status = format!("Update {} ready", tag);
+                    } else {
+                        self.available_update = None;
+                        self.update_status = format!("Up to date (v{})", APP_VERSION);
+                    }
+                } else {
+                    self.update_status = "Check offline".into();
+                }
+            }
+        }
         if let Some(rx) = &self.cli_sync_rx {
             if let Ok(synced) = rx.try_recv() {
                 for (k, v) in synced {
@@ -888,6 +963,14 @@ impl eframe::App for TokenMeterApp {
                                 }
                                 if ui.button("Sync Now").clicked() {
                                     self.trigger_cli_sync();
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("v{}", APP_VERSION)).size(9.5).color(text_muted));
+                                if ui.button("Check Updates").clicked() {
+                                    self.trigger_update_check();
                                     ui.close_menu();
                                 }
                             });
@@ -1336,12 +1419,22 @@ impl eframe::App for TokenMeterApp {
                     .size(11.0)
                     .color(Color32::from_rgb(241, 245, 249)),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("Updated {}", Local::now().format("%H:%M:%S")))
+                if let Some((tag, url)) = &self.available_update {
+                    ui.hyperlink_to(
+                        RichText::new(format!("⬆ {}", tag))
+                            .strong()
                             .size(10.0)
-                            .color(text_muted),
+                            .color(Color32::from_rgb(134, 239, 172)),
+                        url,
                     );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let right_txt = if !self.update_status.is_empty() {
+                        self.update_status.clone()
+                    } else {
+                        format!("Updated {}", Local::now().format("%H:%M:%S"))
+                    };
+                    ui.label(RichText::new(right_txt).size(10.0).color(text_muted));
                 });
             });
         });

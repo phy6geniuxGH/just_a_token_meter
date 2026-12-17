@@ -739,22 +739,29 @@ fn collect_openai(
         }
     }
 
+    let now_ts = Utc::now().timestamp();
     let mut avail_5h = None;
     let mut avail_7d = None;
     let mut resets_5h = None;
     let mut resets_7d = None;
     if let Some((_, rl)) = latest_rl {
         if let Some(p) = rl.get("primary") {
-            if let Some(u) = p.get("used_percent").and_then(Value::as_f64) {
-                avail_5h = Some((100.0 - u).clamp(0.0, 100.0) as f32);
+            let r5 = parse_ts(p.get("resets_at"));
+            if r5.map_or(true, |t| t > now_ts) {
+                if let Some(u) = p.get("used_percent").and_then(Value::as_f64) {
+                    avail_5h = Some((100.0 - u).clamp(0.0, 100.0) as f32);
+                }
+                resets_5h = r5;
             }
-            resets_5h = parse_ts(p.get("resets_at"));
         }
         if let Some(s) = rl.get("secondary") {
-            if let Some(u) = s.get("used_percent").and_then(Value::as_f64) {
-                avail_7d = Some((100.0 - u).clamp(0.0, 100.0) as f32);
+            let r7 = parse_ts(s.get("resets_at"));
+            if r7.map_or(true, |t| t > now_ts) {
+                if let Some(u) = s.get("used_percent").and_then(Value::as_f64) {
+                    avail_7d = Some((100.0 - u).clamp(0.0, 100.0) as f32);
+                }
+                resets_7d = r7;
             }
-            resets_7d = parse_ts(s.get("resets_at"));
         }
     }
 
@@ -1113,6 +1120,16 @@ pub fn collect_all(
     if home.join(".codex").exists() {
         let mut s = collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist);
         apply_live_overrides(&mut s, now, &orca, live_cli);
+        if s.avail_5h_pct.is_none() && s.window_5h_tokens == 0 {
+            s.avail_5h_pct = Some(100.0);
+            s.limit_5h_is_live = true;
+            s.resets_5h_at = None;
+        }
+        if s.avail_7d_pct.is_none() && s.window_7d_tokens == 0 {
+            s.avail_7d_pct = Some(100.0);
+            s.limit_7d_is_live = true;
+            s.resets_7d_at = None;
+        }
         out.push(s);
     }
     if home.join(".gemini").exists() {
