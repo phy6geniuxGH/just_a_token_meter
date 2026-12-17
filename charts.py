@@ -43,7 +43,7 @@ class DailyStackedBarCard(tk.Frame):
             highlightthickness=1,
             highlightbackground=palette.card_border,
             padx=9,
-            pady=6,
+            pady=4,
         )
         self._palette = palette
         self._summaries: list[AgentSummary] = []
@@ -133,12 +133,12 @@ class DailyStackedBarCard(tk.Frame):
         # Chart canvas
         self.canvas = tk.Canvas(
             self,
-            height=104,
+            height=76,
             bg=palette.bg_card,
             highlightthickness=0,
             cursor="hand2",
         )
-        self.canvas.pack(fill="x", pady=(2, 3))
+        self.canvas.pack(fill="x", pady=(1, 2))
         self.canvas.bind("<Configure>", lambda _e: self._redraw())
         self.canvas.bind("<Button-1>", self._on_click)
 
@@ -605,7 +605,7 @@ class ActivityHeatmapCard(tk.Frame):
             highlightthickness=1,
             highlightbackground=palette.card_border,
             padx=9,
-            pady=6,
+            pady=4,
         )
         self._palette = palette
         self._summaries: list[AgentSummary] = []
@@ -695,7 +695,7 @@ class ActivityHeatmapCard(tk.Frame):
 
         self.canvas = tk.Canvas(
             self.canvas_wrap,
-            height=104,
+            height=88,
             bg=palette.bg_card,
             highlightthickness=0,
         )
