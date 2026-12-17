@@ -1540,6 +1540,13 @@ impl eframe::App for TokenMeterApp {
                             .color(Color32::from_rgb(134, 239, 172)),
                         url,
                     );
+                } else {
+                    ui.label(
+                        RichText::new(format!("v{}", APP_VERSION))
+                            .monospace()
+                            .size(9.0)
+                            .color(Color32::from_rgb(71, 85, 105)),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let right_txt = if !self.update_status.is_empty() {

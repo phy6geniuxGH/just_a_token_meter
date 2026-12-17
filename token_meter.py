@@ -1657,6 +1657,17 @@ class TokenMeterApp:
         )
         self.status_lbl.pack(side="right", padx=(0, 6))
 
+        self.version_lbl = tk.Label(
+            self.footer_bottom,
+            text=f"v{APP_VERSION}",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_dim,
+            font=("Consolas", 7),
+        )
+        self.version_lbl.pack(side="left", expand=True)
+        self._bind_drag(self.version_lbl)
+        attach_tooltip(self.version_lbl, f"Just a Token Meter v{APP_VERSION}")
+
     def _build_context_menu(self) -> None:
         self.menu = tk.Menu(
             self.root,
@@ -1897,6 +1908,7 @@ class TokenMeterApp:
         self.status_banner_row.config(bg=palette.bg_card)
         self.status_banner_lbl.config(bg=palette.bg_card)
         self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
+        self.version_lbl.config(bg=palette.bg_root, fg=palette.text_dim)
         self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
 
         self._draw_gauge_icon()
