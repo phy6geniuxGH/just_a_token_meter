@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.5.0";
+const APP_VERSION: &str = "0.1.6.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -29,6 +29,17 @@ fn parse_version_tuple(tag: &str) -> Vec<u32> {
             d.parse::<u32>().ok()
         })
         .collect()
+}
+
+fn quota_status_message(min_avail_5h: Option<f32>) -> (&'static str, u8) {
+    match min_avail_5h {
+        None => ("Let's build", 0),
+        Some(v) if v > 90.0 => ("Let's build", 0),
+        Some(v) if v > 75.0 => ("build more", 1),
+        Some(v) if v > 50.0 => ("We still got millage!", 2),
+        Some(v) if v >= 20.0 => ("We can still get through this", 3),
+        Some(_) => ("Token % near depletion. Wrap things up!", 4),
+    }
 }
 
 fn check_latest_release() -> Option<(String, String)> {
@@ -848,11 +859,22 @@ impl eframe::App for TokenMeterApp {
         if self.last_refresh.elapsed() >= Duration::from_secs(3) {
             self.trigger_refresh();
         }
-        if self.theme_mode == ThemeMode::Animated {
+        let has_critical = self.summaries.iter().any(|s| {
+            !self.hidden_providers.contains(&s.agent)
+                && (s.avail_5h_pct.map_or(false, |a| a < 20.0)
+                    || s.avail_7d_pct.map_or(false, |a| a < 20.0))
+        });
+        if self.theme_mode == ThemeMode::Animated || has_critical {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        let flash_t = 0.5 + 0.5 * (self.start_time.elapsed().as_secs_f32() * 6.0).sin();
+        let flash_red = if self.colorblind {
+            blend_color(Color32::from_rgb(110, 44, 0), Color32::from_rgb(213, 94, 0), flash_t)
+        } else {
+            blend_color(Color32::from_rgb(127, 29, 29), Color32::from_rgb(239, 68, 68), flash_t)
+        };
 
         let accent = self.active_accent();
         let bg_root = Color32::from_rgb(15, 18, 24);
@@ -1040,21 +1062,14 @@ impl eframe::App for TokenMeterApp {
                                 .inner_margin(egui::Margin::same(6));
                             card_frame.show(&mut cols[i], |ui| {
                                 ui.horizontal(|ui| {
-                                    Self::draw_provider_logo(ui, &s.logo_kind, pcol, 13.0);
+                                    Self::draw_provider_logo(ui, &s.logo_kind, pcol, 16.0);
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if let Some(avail) = s.avail_5h_pct {
                                                 let pref = if s.limit_5h_is_live { "" } else { "~" };
-                                                let (txt, col) = if avail <= 10.0 {
-                                                    (
-                                                        format!("! {}{:.0}%", pref, avail),
-                                                        if self.colorblind {
-                                                            Color32::from_rgb(213, 94, 0)
-                                                        } else {
-                                                            Color32::from_rgb(239, 68, 68)
-                                                        },
-                                                    )
+                                                let (txt, col) = if avail < 20.0 {
+                                                    (format!("! {}{:.0}%", pref, avail), flash_red)
                                                 } else if avail <= 25.0 {
                                                     (
                                                         format!("{}{:.0}%", pref, avail),
@@ -1083,13 +1098,7 @@ impl eframe::App for TokenMeterApp {
                                     .map(|a| (a / 100.0).clamp(0.0, 1.0))
                                     .unwrap_or(0.0);
                                 let bar_col = match s.avail_5h_pct {
-                                    Some(a) if a <= 10.0 => {
-                                        if self.colorblind {
-                                            Color32::from_rgb(213, 94, 0)
-                                        } else {
-                                            Color32::from_rgb(239, 68, 68)
-                                        }
-                                    }
+                                    Some(a) if a < 20.0 => flash_red,
                                     Some(a) if a <= 25.0 => {
                                         if self.colorblind {
                                             Color32::from_rgb(230, 159, 0)
@@ -1115,6 +1124,15 @@ impl eframe::App for TokenMeterApp {
                                         Rect::from_min_size(rect.min, Vec2::new(fw, 4.0)),
                                         CornerRadius::same(2),
                                         bar_col,
+                                    );
+                                }
+                                // 20% and 50% vertical reference ticks
+                                let tick_col = Color32::from_rgba_unmultiplied(226, 232, 240, 140);
+                                for frac in [0.20_f32, 0.50_f32] {
+                                    let tx = rect.left() + rect.width() * frac;
+                                    p.line_segment(
+                                        [Pos2::new(tx, rect.top()), Pos2::new(tx, rect.bottom())],
+                                        Stroke::new(1.0_f32, tick_col),
                                     );
                                 }
                                 ui.add_space(3.0);
@@ -1244,18 +1262,13 @@ impl eframe::App for TokenMeterApp {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(tag).size(10.5).color(text_muted));
                                     let avail = avail_opt.unwrap_or(0.0);
-                                    let warn_red = if self.colorblind {
-                                        Color32::from_rgb(213, 94, 0)
-                                    } else {
-                                        Color32::from_rgb(239, 68, 68)
-                                    };
                                     let warn_amb = if self.colorblind {
                                         Color32::from_rgb(240, 228, 66)
                                     } else {
                                         Color32::from_rgb(245, 158, 11)
                                     };
-                                    let bar_color = if avail_opt.is_some() && avail <= 10.0 {
-                                        warn_red
+                                    let bar_color = if avail_opt.is_some() && avail < 20.0 {
+                                        flash_red
                                     } else if avail_opt.is_some() && avail <= 25.0 {
                                         warn_amb
                                     } else if self.theme_mode == ThemeMode::Gradient
@@ -1267,7 +1280,7 @@ impl eframe::App for TokenMeterApp {
                                     };
 
                                     let label_text = if let Some(a) = avail_opt {
-                                        let alert = if a <= 10.0 { "! " } else { "" };
+                                        let alert = if a < 20.0 { "! " } else { "" };
                                         let pfx = if is_live { "" } else { "~" };
                                         format!("{}{}{:.0}% left ({})", alert, pfx, a, format_tokens(tokens))
                                     } else {
@@ -1287,6 +1300,15 @@ impl eframe::App for TokenMeterApp {
                                         let fill_rect =
                                             Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
                                         ui.painter().rect_filled(fill_rect, CornerRadius::same(2), bar_color);
+                                    }
+                                    // Unlabeled 20% and 50% vertical reference ticks
+                                    let tick_col = Color32::from_rgba_unmultiplied(226, 232, 240, 140);
+                                    for frac in [0.20_f32, 0.50_f32] {
+                                        let tx = rect.left() + rect.width() * frac;
+                                        ui.painter().line_segment(
+                                            [Pos2::new(tx, rect.top()), Pos2::new(tx, rect.bottom())],
+                                            Stroke::new(1.0_f32, tick_col),
+                                        );
                                     }
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1404,6 +1426,49 @@ impl eframe::App for TokenMeterApp {
                         ui.add_space(5.0);
                         self.draw_heatmap(ui);
                     }
+                });
+
+            // Coding-font quota status banner above Total / Updated
+            let min_avail_5h = self
+                .summaries
+                .iter()
+                .filter(|s| !self.hidden_providers.contains(&s.agent))
+                .filter_map(|s| s.avail_5h_pct)
+                .reduce(f32::min);
+            let (banner_msg, banner_lvl) = quota_status_message(min_avail_5h);
+            let banner_col = match banner_lvl {
+                0 => {
+                    if self.colorblind {
+                        Color32::from_rgb(0, 158, 115)
+                    } else {
+                        Color32::from_rgb(34, 197, 94)
+                    }
+                }
+                1 => accent,
+                2 => Color32::from_rgb(241, 245, 249),
+                3 => {
+                    if self.colorblind {
+                        Color32::from_rgb(240, 228, 66)
+                    } else {
+                        Color32::from_rgb(245, 158, 11)
+                    }
+                }
+                _ => flash_red,
+            };
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(bg_card)
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("> {}", banner_msg))
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(banner_col),
+                    );
                 });
 
             // Pinned Footer
