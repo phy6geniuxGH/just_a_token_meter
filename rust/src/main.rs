@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.8.0";
+const APP_VERSION: &str = "0.1.9.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -919,6 +919,7 @@ impl eframe::App for TokenMeterApp {
         let panel_frame = egui::Frame::new()
             .fill(bg_root)
             .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10));
 
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
@@ -991,7 +992,7 @@ impl eframe::App for TokenMeterApp {
                         {
                             self.show_models = !self.show_models;
                         }
-                        ui.menu_button("CAP▾", |ui| {
+                        ui.menu_button("OPT▾", |ui| {
                             ui.label(RichText::new("Caps in Millions (0 = hide %)").strong().size(10.0));
                             ui.label(
                                 RichText::new("Reads Codex/Orca/Claude local caches (offline).")
@@ -1103,7 +1104,7 @@ impl eframe::App for TokenMeterApp {
                             let card_frame = egui::Frame::new()
                                 .fill(bg_card)
                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-                                .corner_radius(CornerRadius::same(4))
+                                .corner_radius(CornerRadius::same(5))
                                 .inner_margin(egui::Margin::same(6));
                             card_frame.show(&mut cols[i], |ui| {
                                 ui.horizontal(|ui| {
@@ -1256,7 +1257,7 @@ impl eframe::App for TokenMeterApp {
                         let card_frame = egui::Frame::new()
                             .fill(bg_card)
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-                            .corner_radius(CornerRadius::same(4))
+                            .corner_radius(CornerRadius::same(5))
                             .inner_margin(egui::Margin::same(8));
 
                         card_frame.show(ui, |ui| {

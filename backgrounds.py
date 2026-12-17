@@ -22,6 +22,8 @@ class ScenicBackdropCanvas(tk.Canvas):
         super().__init__(master, height=height, bg="#080A16", highlightthickness=0, bd=0)
         self._scene: str = "galactic"
         self._t: float = 0.0
+        self._frame_seq: int = 0
+        self._cur_tag: str = "f0"
         rng = random.Random(42)
 
         # Galactic stars: (nx, ny, radius, twinkle_speed, phase)
@@ -57,8 +59,13 @@ class ScenicBackdropCanvas(tk.Canvas):
         self._t = t
         w = max(240, self.winfo_width())
         h = max(32, self.winfo_height())
-        self.delete("all")
+        prev_tag = self._cur_tag
+        self._frame_seq += 1
+        new_tag = f"f{self._frame_seq}"
+        self._cur_tag = new_tag
 
+        # Draw complete new frame tagged with `new_tag`, then delete `prev_tag` (zero blank-frame flash!)
+        before_ids = set(self.find_all())
         if self._scene == "jellyfish":
             self._draw_jellyfish(w, h, t)
         elif self._scene == "sky":
@@ -69,6 +76,11 @@ class ScenicBackdropCanvas(tk.Canvas):
             self._draw_day_night(w, h, t)
         else:
             self._draw_galactic(w, h, t)
+
+        for item_id in self.find_all():
+            if item_id not in before_ids:
+                self.addtag_withtag(new_tag, item_id)
+        self.delete(prev_tag)
 
     def _fill_vertical_gradient(self, w: int, h: int, top_c: str, bot_c: str, bands: int = 8) -> None:
         bh = h / float(bands)
