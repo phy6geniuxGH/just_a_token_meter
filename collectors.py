@@ -1037,23 +1037,41 @@ class UsageCollector:
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
 
+        now_ts = time.time()
         if latest_rl is not None:
             rl_data = latest_rl[1]
             summary.tier = detect_openai_tier(self.home, rl_data)
             primary = rl_data.get("primary")
             if isinstance(primary, dict) and primary.get("used_percent") is not None:
-                used5 = max(0.0, min(100.0, float(primary["used_percent"])))
-                summary.limit_5h_pct = used5
-                summary.avail_5h_pct = max(0.0, 100.0 - used5)
-                summary.limit_5h_is_live = True
-                summary.limit_5h_resets_at = _parse_iso_timestamp(primary.get("resets_at"))
+                r5 = _parse_iso_timestamp(primary.get("resets_at"))
+                if r5 is None or r5 > now_ts:
+                    used5 = max(0.0, min(100.0, float(primary["used_percent"])))
+                    summary.limit_5h_pct = used5
+                    summary.avail_5h_pct = max(0.0, 100.0 - used5)
+                    summary.limit_5h_is_live = True
+                    summary.limit_5h_resets_at = r5
             secondary = rl_data.get("secondary")
             if isinstance(secondary, dict) and secondary.get("used_percent") is not None:
-                used7 = max(0.0, min(100.0, float(secondary["used_percent"])))
-                summary.limit_7d_pct = used7
-                summary.avail_7d_pct = max(0.0, 100.0 - used7)
-                summary.limit_7d_is_live = True
-                summary.limit_7d_resets_at = _parse_iso_timestamp(secondary.get("resets_at"))
+                r7 = _parse_iso_timestamp(secondary.get("resets_at"))
+                if r7 is None or r7 > now_ts:
+                    used7 = max(0.0, min(100.0, float(secondary["used_percent"])))
+                    summary.limit_7d_pct = used7
+                    summary.avail_7d_pct = max(0.0, 100.0 - used7)
+                    summary.limit_7d_is_live = True
+                    summary.limit_7d_resets_at = r7
+
+        self._apply_live_cache_overrides(summary, now_ts)
+        # If 5h/7d window already reset and no tokens were used since, show 100% left cleanly
+        if summary.avail_5h_pct is None and summary.window_5h_tokens == 0:
+            summary.limit_5h_pct = 0.0
+            summary.avail_5h_pct = 100.0
+            summary.limit_5h_is_live = True
+            summary.limit_5h_resets_at = None
+        if summary.avail_7d_pct is None and summary.window_7d_tokens == 0:
+            summary.limit_7d_pct = 0.0
+            summary.avail_7d_pct = 100.0
+            summary.limit_7d_is_live = True
+            summary.limit_7d_resets_at = None
 
         self._apply_custom_limits(summary)
         return summary
