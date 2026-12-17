@@ -13,47 +13,53 @@ def draw_provider_logo(
     bg: str,
     size: int = 16,
 ) -> None:
-    """Draws a crisp vector logo scaled cleanly to `size x size` pixels."""
+    """Draws a crisp, symmetric vector logo scaled cleanly to `size x size` pixels."""
     canvas.config(bg=bg, width=size, height=size)
     canvas.delete("all")
-    s = size / 16.0
-    cx = 8.0 * s
-    cy = 8.0 * s
+    cx = (size - 1) / 2.0
+    cy = (size - 1) / 2.0
+    r = (size - 2) / 2.0
 
     if logo_kind == "claude":
+        # Crisp 8-ray symmetric starburst with alternating ray lengths
         for i in range(8):
-            ang = math.radians(i * 45.0 + 15.0)
-            r_out = (6.6 if i % 2 == 0 else 5.2) * s
+            ang = math.radians(i * 45.0)
+            r_out = r * (0.96 if i % 2 == 0 else 0.74)
             x2 = cx + math.cos(ang) * r_out
             y2 = cy + math.sin(ang) * r_out
             canvas.create_line(
-                cx, cy, x2, y2, fill=color, width=max(1.2, 1.7 * s), capstyle="round"
+                cx, cy, x2, y2, fill=color, width=max(1.4, size * 0.115), capstyle="round"
             )
-        r_c = 1.9 * s
+        r_c = max(1.6, r * 0.30)
         canvas.create_oval(cx - r_c, cy - r_c, cx + r_c, cy + r_c, fill=color, outline="")
 
     elif logo_kind in ("openai", "codex"):
+        # Clean symmetric 6-petal rosette knot with crisp inner hexagon core
+        orbit = r * 0.44
+        r_p = r * 0.42
+        stroke = max(1.2, size * 0.085)
         for i in range(6):
-            ang = math.radians(i * 60.0)
-            px = cx + math.cos(ang) * (3.1 * s)
-            py = cy + math.sin(ang) * (3.1 * s)
-            r_p = 2.9 * s
+            ang = math.radians(i * 60.0 - 90.0)
+            px = cx + math.cos(ang) * orbit
+            py = cy + math.sin(ang) * orbit
             canvas.create_oval(
-                px - r_p, py - r_p, px + r_p, py + r_p, outline=color, width=max(1.0, 1.25 * s)
+                px - r_p, py - r_p, px + r_p, py + r_p, outline=color, width=stroke
             )
-        r_h = 1.7 * s
-        canvas.create_oval(cx - r_h, cy - r_h, cx + r_h, cy + r_h, fill=bg, outline="")
+        r_h = max(1.6, r * 0.28)
+        canvas.create_oval(cx - r_h, cy - r_h, cx + r_h, cy + r_h, fill=bg, outline=color, width=max(1.0, stroke * 0.8))
 
     elif logo_kind in ("google", "gemini"):
+        # Sharp 4-point Gemini sparkle (slim waist so it never looks like a diamond)
+        w = r * 0.28
         pts = [
-            cx, 1.0 * s,
-            cx + 2.1 * s, cy - 2.1 * s,
-            15.0 * s, cy,
-            cx + 2.1 * s, cy + 2.1 * s,
-            cx, 15.0 * s,
-            cx - 2.1 * s, cy + 2.1 * s,
-            1.0 * s, cy,
-            cx - 2.1 * s, cy - 2.1 * s,
+            cx, cy - r,
+            cx + w, cy - w,
+            cx + r, cy,
+            cx + w, cy + w,
+            cx, cy + r,
+            cx - w, cy + w,
+            cx - r, cy,
+            cx - w, cy - w,
         ]
         canvas.create_polygon(pts, fill=color, outline="", smooth=False)
 
@@ -61,7 +67,7 @@ def draw_provider_logo(
         pts = []
         for i in range(6):
             ang = math.radians(i * 60.0 - 30.0)
-            pts.extend([cx + math.cos(ang) * (6.0 * s), cy + math.sin(ang) * (6.0 * s)])
-        canvas.create_polygon(pts, fill="", outline=color, width=max(1.2, 1.5 * s))
-        r_c = 1.9 * s
+            pts.extend([cx + math.cos(ang) * (r * 0.88), cy + math.sin(ang) * (r * 0.88)])
+        canvas.create_polygon(pts, fill="", outline=color, width=max(1.2, size * 0.095))
+        r_c = max(1.6, r * 0.28)
         canvas.create_oval(cx - r_c, cy - r_c, cx + r_c, cy + r_c, fill=color, outline="")

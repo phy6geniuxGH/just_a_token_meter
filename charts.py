@@ -277,7 +277,7 @@ class DailyStackedBarCard(tk.Frame):
                 )
                 pill.grid(row=r, column=col, sticky="ew", padx=pad_x, pady=1)
 
-                icon = tk.Canvas(pill, width=13, height=13, bg=p.bg_chip, highlightthickness=0, cursor="hand2")
+                icon = tk.Canvas(pill, width=16, height=16, bg=p.bg_chip, highlightthickness=0, cursor="hand2")
                 icon.pack(side="left", padx=(0, 5))
 
                 pct_lbl = tk.Label(
@@ -325,7 +325,7 @@ class DailyStackedBarCard(tk.Frame):
                 highlightbackground=pcol,
             )
             icon_color = blend_hex(pill_bg, pcol, 0.45) if is_dimmed else pcol
-            draw_provider_logo(icon, logo_kind, icon_color, pill_bg, size=13)
+            draw_provider_logo(icon, logo_kind, icon_color, pill_bg, size=16)
             pct_lbl.config(
                 text=f"{pct:.0f}%",
                 bg=pill_bg,
@@ -660,8 +660,8 @@ class ActivityHeatmapCard(tk.Frame):
                 cursor="hand2",
             )
             wrap.pack(side="left", padx=(3, 0))
-            cv = tk.Canvas(wrap, width=12, height=12, bg=palette.bg_pill, highlightthickness=0, cursor="hand2")
-            draw_provider_logo(cv, kind, color, palette.bg_pill, size=12)
+            cv = tk.Canvas(wrap, width=15, height=15, bg=palette.bg_pill, highlightthickness=0, cursor="hand2")
+            draw_provider_logo(cv, kind, color, palette.bg_pill, size=15)
             cv.pack()
             wrap.bind("<Button-1>", lambda _e, k=key: self._set_filter(k))
             cv.bind("<Button-1>", lambda _e, k=key: self._set_filter(k))
@@ -775,7 +775,7 @@ class ActivityHeatmapCard(tk.Frame):
             bg = p.bg_pill_active if active else p.bg_pill
             pcol = provider_color(k, color, p.colorblind)
             wrap.config(bg=bg, highlightthickness=1 if active else 0, highlightbackground=pcol)
-            draw_provider_logo(cv, kind, pcol if active else blend_hex(bg, pcol, 0.55), bg, size=12)
+            draw_provider_logo(cv, kind, pcol if active else blend_hex(bg, pcol, 0.55), bg, size=15)
 
         for k, b in self.range_btns.items():
             active = k == self._range_key

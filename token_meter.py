@@ -75,7 +75,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.5.0"
+APP_VERSION = "0.1.6.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -110,6 +110,23 @@ def check_latest_release() -> tuple[str | None, str | None]:
 LIVE_DOT_ON = "#22C55E"
 WARN_AMBER = "#F59E0B"
 WARN_RED = "#EF4444"
+WARN_RED_DIM = "#7F1D1D"
+COLORBLIND_WARN_RED_DIM = "#6E2C00"
+
+
+def compute_quota_status_message(min_avail_5h: float | None) -> tuple[str, str]:
+    """Returns (coding_font_message, level) based on lowest 5h available % across visible providers."""
+    if min_avail_5h is None:
+        return ("Let's build", "high")
+    if min_avail_5h > 90.0:
+        return ("Let's build", "high")
+    if min_avail_5h > 75.0:
+        return ("build more", "good")
+    if min_avail_5h > 50.0:
+        return ("We still got millage!", "mid")
+    if min_avail_5h >= 20.0:
+        return ("We can still get through this", "low")
+    return ("Token % near depletion. Wrap things up!", "critical")
 
 OPACITY_STEPS = (0.96, 0.88, 0.76)
 REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
@@ -382,6 +399,8 @@ class WindowBarRow(tk.Frame):
         self._palette = palette
         self._ratio = 0.0
         self._warn_color: str | None = None
+        self._is_critical: bool = False
+        self._flash_color: str | None = None
         self._row_bg = palette.bg_card
         self._grad_y = 0.5
 
@@ -435,31 +454,43 @@ class WindowBarRow(tk.Frame):
             self.val_lbl.config(bg=row_bg, fg=palette.text_primary)
         self._redraw()
 
+    def set_flash_color(self, color: str) -> None:
+        if not self._is_critical:
+            return
+        self._flash_color = color
+        self.val_lbl.config(fg=color)
+        self._redraw()
+
     def _redraw(self, _event: tk.Event[Any] | None = None) -> None:
         w = max(1, self.canvas.winfo_width())
         fill_w = int(w * self._ratio)
         if self._ratio > 0 and fill_w < 3:
             fill_w = 3
         self.canvas.delete("all")
-        if fill_w <= 0:
-            return
 
-        if self._warn_color:
-            self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self._warn_color, outline="")
-            return
+        if fill_w > 0:
+            active_warn = (self._flash_color or self._warn_color) if self._is_critical else self._warn_color
+            if active_warn:
+                self.canvas.create_rectangle(0, 0, fill_w, 5, fill=active_warn, outline="")
+            elif self._palette.use_gradient:
+                steps = min(20, max(4, fill_w // 8))
+                seg_w = fill_w / steps
+                for i in range(steps):
+                    x0 = int(i * seg_w)
+                    x1 = int((i + 1) * seg_w) + 1
+                    nx = (i + 0.5) / steps
+                    t = sample_directional_t(self._palette.gradient_dir, nx, self._grad_y)
+                    c = blend_hex(self._palette.accent, self._palette.accent2, t)
+                    self.canvas.create_rectangle(x0, 0, min(fill_w, x1), 5, fill=c, outline="")
+            else:
+                self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self.accent, outline="")
 
-        if self._palette.use_gradient:
-            steps = min(20, max(4, fill_w // 8))
-            seg_w = fill_w / steps
-            for i in range(steps):
-                x0 = int(i * seg_w)
-                x1 = int((i + 1) * seg_w) + 1
-                nx = (i + 0.5) / steps
-                t = sample_directional_t(self._palette.gradient_dir, nx, self._grad_y)
-                c = blend_hex(self._palette.accent, self._palette.accent2, t)
-                self.canvas.create_rectangle(x0, 0, min(fill_w, x1), 5, fill=c, outline="")
-        else:
-            self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self.accent, outline="")
+        # Visual cues: crisp unlabeled 20% and 50% vertical reference ticks
+        if w >= 20:
+            tick_col = blend_hex(self._palette.bg_bar_track, "#FFFFFF", 0.45)
+            for frac in (0.20, 0.50):
+                tx = max(1, min(w - 2, int(round(w * frac))))
+                self.canvas.create_line(tx, 0, tx, 5, fill=tick_col, width=1)
 
     def update_bar(
         self,
@@ -474,25 +505,37 @@ class WindowBarRow(tk.Frame):
         if avail_pct is not None:
             avail = max(0.0, min(100.0, float(avail_pct)))
             self._ratio = avail / 100.0
-            if avail <= 10.0:
+            if avail < 20.0:
+                self._is_critical = True
                 self._warn_color = warn_red
                 alert_prefix = "! "
             elif avail <= 25.0:
+                self._is_critical = False
+                self._flash_color = None
                 self._warn_color = warn_amber
                 alert_prefix = ""
             else:
+                self._is_critical = False
+                self._flash_color = None
                 self._warn_color = None
                 alert_prefix = ""
 
             prefix = "" if is_live else "~"
+            disp_col = (
+                (self._flash_color or self._warn_color)
+                if self._is_critical
+                else (self._warn_color if self._warn_color else self._palette.text_primary)
+            )
             self.val_lbl.config(
                 text=f"{alert_prefix}{prefix}{avail:.0f}% left ({tok_str})",
-                fg=self._warn_color if self._warn_color else self._palette.text_primary,
-                font=("Consolas", 8, "bold") if avail <= 10.0 else ("Consolas", 8),
+                fg=disp_col,
+                font=("Consolas", 8, "bold") if avail < 20.0 else ("Consolas", 8),
             )
         else:
             self._ratio = (tokens / share_denominator) if share_denominator > 0 else 0.0
             self._ratio = max(0.0, min(1.0, self._ratio))
+            self._is_critical = False
+            self._flash_color = None
             self._warn_color = None
             self.val_lbl.config(text=tok_str, fg=self._palette.text_secondary, font=("Consolas", 8))
 
@@ -859,6 +902,7 @@ class TokenMeterApp:
         self._eye_blink = 0.0  # 0.0=open, 1.0=closed
         self._eye_blink_dir = 0
         self._eye_tick_count = 0
+        self._banner_level: str = "high"
         self._theme_win: tk.Toplevel | None = None
         self._budgets_win: tk.Toplevel | None = None
         self._picking_color: bool = False
@@ -1149,6 +1193,25 @@ class TokenMeterApp:
         if dirty_eye:
             self._draw_eye_o()
 
+        # Smooth flashing red pulse for any bar or status banner below 20% available
+        flash_t = 0.5 + 0.5 * math.sin(self._eye_tick_count * 0.42)
+        if self.palette.colorblind:
+            flash_col = blend_hex(COLORBLIND_WARN_RED_DIM, COLORBLIND_WARN_RED, flash_t)
+        else:
+            flash_col = blend_hex(WARN_RED_DIM, WARN_RED, flash_t)
+        for card in self.cards.values():
+            if card.bar_5h._is_critical:
+                card.bar_5h.set_flash_color(flash_col)
+            if card.bar_7d._is_critical:
+                card.bar_7d.set_flash_color(flash_col)
+        for cp in self.compact_pills.values():
+            if cp.get("is_critical"):
+                cp["bar_color"] = flash_col
+                cp["pct_lbl"].config(fg=flash_col)
+                self._redraw_compact_bar(cp, self.palette)
+        if self._banner_level == "critical":
+            self.status_banner_lbl.config(fg=flash_col)
+
         self.root.after(70, self._tick_eye_and_gauge)
 
     def _draw_top_strip(self, override_color: str | None = None) -> None:
@@ -1429,8 +1492,27 @@ class TokenMeterApp:
         self.footer.pack(fill="x", pady=(4, 0))
         self._bind_drag(self.footer)
 
+        # Coding-font quota status display above Total / Updated
+        self.status_banner_row = tk.Frame(self.footer, bg=self.palette.bg_card, padx=8, pady=3)
+        self.status_banner_row.pack(fill="x", pady=(0, 5))
+        self._bind_drag(self.status_banner_row)
+        self.status_banner_lbl = tk.Label(
+            self.status_banner_row,
+            text="> Let's build",
+            bg=self.palette.bg_card,
+            fg=self.palette.accent,
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+        )
+        self.status_banner_lbl.pack(side="left", fill="x", expand=True)
+        self._bind_drag(self.status_banner_lbl)
+
+        self.footer_bottom = tk.Frame(self.footer, bg=self.palette.bg_root)
+        self.footer_bottom.pack(fill="x")
+        self._bind_drag(self.footer_bottom)
+
         self.grand_total_lbl = tk.Label(
-            self.footer,
+            self.footer_bottom,
             text="Total: 0",
             bg=self.palette.bg_root,
             fg=self.palette.text_primary,
@@ -1439,7 +1521,7 @@ class TokenMeterApp:
         self.grand_total_lbl.pack(side="left")
 
         self.update_badge = tk.Label(
-            self.footer,
+            self.footer_bottom,
             text="",
             bg="#14532D",
             fg="#86EFAC",
@@ -1457,7 +1539,7 @@ class TokenMeterApp:
 
         # Bottom-right dynamic resize grip (always visible in pinned footer!)
         self.resize_grip = tk.Canvas(
-            self.footer,
+            self.footer_bottom,
             width=12,
             height=12,
             bg=self.palette.bg_root,
@@ -1472,7 +1554,7 @@ class TokenMeterApp:
         attach_tooltip(self.resize_grip, "Drag any edge/corner to resize · Double-click to auto-fit")
 
         self.status_lbl = tk.Label(
-            self.footer,
+            self.footer_bottom,
             text="Loading…",
             bg=self.palette.bg_root,
             fg=self.palette.text_muted,
@@ -1682,7 +1764,7 @@ class TokenMeterApp:
             cp["bot"].config(bg=palette.bg_card)
             cp["logo"].config(bg=palette.bg_card)
             cp["logo"].delete("all")
-            draw_provider_logo(cp["logo"], cp["logo_kind"], pcol, palette.bg_card, size=12)
+            draw_provider_logo(cp["logo"], cp["logo_kind"], pcol, palette.bg_card, size=16)
             cp["pct_lbl"].config(bg=palette.bg_card)
             cp["tok_lbl"].config(bg=palette.bg_card, fg=palette.text_secondary)
             cp["eta_lbl"].config(bg=palette.bg_card, fg=palette.text_muted)
@@ -1712,6 +1794,9 @@ class TokenMeterApp:
         self.heatmap_card.apply_theme(palette)
 
         self.footer.config(bg=palette.bg_root)
+        self.footer_bottom.config(bg=palette.bg_root)
+        self.status_banner_row.config(bg=palette.bg_card)
+        self.status_banner_lbl.config(bg=palette.bg_card)
         self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
         self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
 
@@ -2735,6 +2820,12 @@ class TokenMeterApp:
         if ratio > 0.0:
             fw = max(2, int(w * max(0.0, min(1.0, ratio))))
             bar.create_rectangle(0, 0, fw, h, fill=cp.get("bar_color") or palette.accent, outline="")
+        # Unlabeled 20% and 50% vertical reference ticks
+        if w >= 20:
+            tick_col = blend_hex(palette.bg_bar_track, "#FFFFFF", 0.45)
+            for frac in (0.20, 0.50):
+                tx = max(1, min(w - 2, int(round(w * frac))))
+                bar.create_line(tx, 0, tx, h, fill=tick_col, width=1)
 
     def _ensure_provider_widgets(self, summaries: list[AgentSummary]) -> None:
         for idx, s in enumerate(summaries):
@@ -2761,10 +2852,10 @@ class TokenMeterApp:
                 top.pack(fill="x")
                 pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
                 logo = tk.Canvas(
-                    top, width=12, height=12, bg=self.palette.bg_card, highlightthickness=0
+                    top, width=16, height=16, bg=self.palette.bg_card, highlightthickness=0
                 )
                 logo.pack(side="left", padx=(0, 4))
-                draw_provider_logo(logo, s.logo_kind, pcol, self.palette.bg_card, size=12)
+                draw_provider_logo(logo, s.logo_kind, pcol, self.palette.bg_card, size=16)
 
                 pct_lbl = tk.Label(
                     top,
@@ -2853,6 +2944,24 @@ class TokenMeterApp:
         self.grand_total_lbl.config(
             text=f"Total ({TIMEFRAME_LABELS[self.timeframe]}): {format_tokens(grand_total)}"
         )
+
+        # Update coding-font quota status banner from minimum 5h available % across visible providers
+        avail_5h_vals = [
+            float(s.avail_5h_pct) for s in visible_summaries if s.avail_5h_pct is not None
+        ]
+        min_avail = min(avail_5h_vals) if avail_5h_vals else None
+        msg, level = compute_quota_status_message(min_avail)
+        self._banner_level = level
+        warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
+        warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
+        lvl_colors = {
+            "high": LIVE_DOT_ON if not self.palette.colorblind else "#009E73",
+            "good": self.palette.accent,
+            "mid": self.palette.text_primary,
+            "low": warn_amber,
+            "critical": warn_red,
+        }
+        self.status_banner_lbl.config(text=f"> {msg}", fg=lvl_colors.get(level, self.palette.text_primary))
         self._fit_window()
 
     def _on_data_ready(self, tf: str, summaries: list[AgentSummary]) -> None:
@@ -2880,18 +2989,21 @@ class TokenMeterApp:
                 if s.avail_5h_pct is not None:
                     avail = max(0.0, min(100.0, float(s.avail_5h_pct)))
                     prefix = "" if s.limit_5h_is_live else "~"
-                    if avail <= 10.0:
+                    if avail < 20.0:
                         txt_col = warn_red
                         bar_col = warn_red
                         pct_txt = f"! {prefix}{avail:.0f}%"
+                        cp["is_critical"] = True
                     elif avail <= 25.0:
                         txt_col = warn_amber
                         bar_col = warn_amber
                         pct_txt = f"{prefix}{avail:.0f}%"
+                        cp["is_critical"] = False
                     else:
                         txt_col = self.palette.text_primary
                         bar_col = pcol
                         pct_txt = f"{prefix}{avail:.0f}%"
+                        cp["is_critical"] = False
                     cp["pct_lbl"].config(text=pct_txt, fg=txt_col)
                     cp["ratio"] = avail / 100.0
                     cp["bar_color"] = bar_col
@@ -2899,6 +3011,7 @@ class TokenMeterApp:
                     cp["pct_lbl"].config(text="5h", fg=self.palette.text_muted)
                     cp["ratio"] = (s.window_5h_tokens / total_5h_all) if total_5h_all > 0 else 0.0
                     cp["bar_color"] = pcol
+                    cp["is_critical"] = False
                 cp["tok_lbl"].config(text=format_tokens(s.window_5h_tokens))
                 eta = format_reset_countdown(s.limit_5h_resets_at)
                 cp["eta_lbl"].config(text=f"↺{eta}" if eta else "")
