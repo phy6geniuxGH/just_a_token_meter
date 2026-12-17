@@ -1448,3 +1448,36 @@ class UsageCollector:
                 if s.window_7d_tokens > 0 or s.total_tokens > 0:
                     results.append(s)
         return results
+
+    def build_sync_diagnostics(self) -> str:
+        """Builds a compact, 100% redacted (no emails/paths/secrets) sync diagnostics snapshot."""
+        now_ts = time.time()
+        now_str = datetime.fromtimestamp(now_ts).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        lines = [f"TokenMeter Sync Diagnostics ({now_str})"]
+        orca = self._read_orca_quota_cache()
+        summaries = self.collect_all("5h")
+        for s in summaries:
+            a5 = f"{s.avail_5h_pct:.1f}%" if s.avail_5h_pct is not None else "None"
+            a7 = f"{s.avail_7d_pct:.1f}%" if s.avail_7d_pct is not None else "None"
+            r5 = format_reset_time_and_eta(s.limit_5h_resets_at)
+            r7 = format_reset_time_and_eta(s.limit_7d_resets_at, include_date=True)
+            lines.append(
+                f"  {s.agent:7s} | 5h={a5} (live={s.limit_5h_is_live}, tok={format_tokens(s.window_5h_tokens)}, rst={r5})"
+                f" | Wk={a7} (live={s.limit_7d_is_live}, tok={format_tokens(s.window_7d_tokens)}, rst={r7})"
+            )
+            o_agent = orca.get(s.agent, {})
+            if o_agent:
+                parts = []
+                for wk in ("5h", "7d"):
+                    if wk in o_agent:
+                        ts, pct, rst = o_agent[wk]
+                        age = max(0, int(now_ts - ts))
+                        exp = "EXP" if (rst and rst <= now_ts) else "ACT"
+                        parts.append(f"{wk}:avail={100 - pct:.0f}%/age={age}s/{exp}")
+                lines.append(f"    orca_cache: {', '.join(parts)}")
+        return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    if "--diag" in sys.argv:
+        print(UsageCollector().build_sync_diagnostics())
