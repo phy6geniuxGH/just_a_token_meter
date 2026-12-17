@@ -583,10 +583,13 @@ fn collect_openai(
     cutoff_5h: i64,
     cutoff_7d: i64,
     cutoff_hist: i64,
-) -> AgentSummary {
+    orca: &LiveQuotaMap,
+) -> (AgentSummary, i64) {
     let mut total_tokens = 0u64;
     let mut w5 = 0u64;
     let mut w7 = 0u64;
+    let mut all_5h_events: Vec<(i64, u64)> = Vec::new();
+    let mut all_7d_events: Vec<(i64, u64)> = Vec::new();
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
@@ -665,9 +668,11 @@ fn collect_openai(
                 let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
                 if ts >= cutoff_5h {
                     w5 += delta;
+                    all_5h_events.push((ts, delta));
                 }
                 if ts >= cutoff_7d {
                     w7 += delta;
+                    all_7d_events.push((ts, delta));
                 }
                 if ts >= cutoff_hist {
                     *daily.entry(day_key(ts)).or_insert(0) += delta;
@@ -740,10 +745,13 @@ fn collect_openai(
     }
 
     let now_ts = Utc::now().timestamp();
+    let rl_ts = latest_rl.as_ref().map(|(m, _)| *m).unwrap_or(0);
     let mut avail_5h = None;
     let mut avail_7d = None;
     let mut resets_5h = None;
     let mut resets_7d = None;
+    let mut expired_r5: Option<i64> = None;
+    let mut expired_r7: Option<i64> = None;
     if let Some((_, rl)) = latest_rl {
         if let Some(p) = rl.get("primary") {
             let r5 = parse_ts(p.get("resets_at"));
@@ -752,6 +760,8 @@ fn collect_openai(
                     avail_5h = Some((100.0 - u).clamp(0.0, 100.0) as f32);
                 }
                 resets_5h = r5;
+            } else {
+                expired_r5 = r5;
             }
         }
         if let Some(s) = rl.get("secondary") {
@@ -761,11 +771,45 @@ fn collect_openai(
                     avail_7d = Some((100.0 - u).clamp(0.0, 100.0) as f32);
                 }
                 resets_7d = r7;
+            } else {
+                expired_r7 = r7;
             }
         }
     }
 
-    AgentSummary {
+    if let Some((o5, o7)) = orca.get("codex") {
+        if let Some(r5) = o5.as_ref().and_then(|x| x.resets_at) {
+            if r5 <= now_ts && expired_r5.map_or(true, |e| r5 > e) {
+                expired_r5 = Some(r5);
+            }
+        }
+        if let Some(r7) = o7.as_ref().and_then(|x| x.resets_at) {
+            if r7 <= now_ts && expired_r7.map_or(true, |e| r7 > e) {
+                expired_r7 = Some(r7);
+            }
+        }
+    }
+
+    if avail_5h.is_none() {
+        if let Some(er5) = expired_r5 {
+            w5 = all_5h_events
+                .iter()
+                .filter(|(ts, _)| *ts >= er5)
+                .map(|(_, t)| *t)
+                .sum();
+        }
+    }
+    if avail_7d.is_none() {
+        if let Some(er7) = expired_r7 {
+            w7 = all_7d_events
+                .iter()
+                .filter(|(ts, _)| *ts >= er7)
+                .map(|(_, t)| *t)
+                .sum();
+        }
+    }
+
+    let summary = AgentSummary {
         agent: "codex".into(),
         display_name: "OpenAI".into(),
         tier: detect_openai_tier(home),
@@ -783,7 +827,8 @@ fn collect_openai(
         last_activity: last_act,
         model_usage: finalize_models("codex", &models),
         daily_tokens: daily,
-    }
+    };
+    (summary, rl_ts)
 }
 
 fn collect_google(
@@ -1054,6 +1099,7 @@ fn apply_live_overrides(
     now_ts: i64,
     orca: &LiveQuotaMap,
     cli: &LiveQuotaMap,
+    existing_ts: i64,
 ) {
     let pick = |is_5h: bool| -> Option<&LiveQuotaReading> {
         let mut best: Option<&LiveQuotaReading> = None;
@@ -1076,8 +1122,8 @@ fn apply_live_overrides(
         best
     };
 
-    if !summary.limit_5h_is_live {
-        if let Some(rd) = pick(true) {
+    if let Some(rd) = pick(true) {
+        if !summary.limit_5h_is_live || rd.rec_ts > existing_ts {
             summary.avail_5h_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
             summary.limit_5h_is_live = true;
             if rd.resets_at.is_some() {
@@ -1085,8 +1131,8 @@ fn apply_live_overrides(
             }
         }
     }
-    if !summary.limit_7d_is_live {
-        if let Some(rd) = pick(false) {
+    if let Some(rd) = pick(false) {
+        if !summary.limit_7d_is_live || rd.rec_ts > existing_ts {
             summary.avail_7d_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
             summary.limit_7d_is_live = true;
             if rd.resets_at.is_some() {
@@ -1114,12 +1160,12 @@ pub fn collect_all(
     let mut out = Vec::new();
     if home.join(".claude").exists() {
         let mut s = collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
-        apply_live_overrides(&mut s, now, &orca, live_cli);
+        apply_live_overrides(&mut s, now, &orca, live_cli, 0);
         out.push(s);
     }
     if home.join(".codex").exists() {
-        let mut s = collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist);
-        apply_live_overrides(&mut s, now, &orca, live_cli);
+        let (mut s, rl_ts) = collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, &orca);
+        apply_live_overrides(&mut s, now, &orca, live_cli, rl_ts);
         if s.avail_5h_pct.is_none() && s.window_5h_tokens == 0 {
             s.avail_5h_pct = Some(100.0);
             s.limit_5h_is_live = true;
@@ -1134,7 +1180,7 @@ pub fn collect_all(
     }
     if home.join(".gemini").exists() {
         let mut s = collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
-        apply_live_overrides(&mut s, now, &orca, live_cli);
+        apply_live_overrides(&mut s, now, &orca, live_cli, 0);
         out.push(s);
     }
     out

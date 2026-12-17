@@ -527,7 +527,13 @@ class UsageCollector:
                 pass
         return synced
 
-    def _apply_live_cache_overrides(self, summary: AgentSummary, now_ts: float) -> None:
+    def _apply_live_cache_overrides(
+        self,
+        summary: AgentSummary,
+        now_ts: float,
+        existing_5h_ts: float = 0.0,
+        existing_7d_ts: float = 0.0,
+    ) -> None:
         """Applies freshest non-expired live quota reading from opt-in CLI sync or local Orca cache."""
         orca = self._read_orca_quota_cache().get(summary.agent, {})
         cli = self._live_cli_quotas.get(summary.agent, {})
@@ -549,17 +555,17 @@ class UsageCollector:
             if not candidates:
                 continue
             candidates.sort(key=lambda t: t[0], reverse=True)
-            _rec_ts, used_pct, resets_at = candidates[0]
+            rec_ts, used_pct, resets_at = candidates[0]
             avail = max(0.0, min(100.0, 100.0 - used_pct))
             if win == "5h":
-                if not summary.limit_5h_is_live:
+                if not summary.limit_5h_is_live or rec_ts > existing_5h_ts:
                     summary.limit_5h_pct = used_pct
                     summary.avail_5h_pct = avail
                     summary.limit_5h_is_live = True
                     if resets_at:
                         summary.limit_5h_resets_at = resets_at
             else:
-                if not summary.limit_7d_is_live:
+                if not summary.limit_7d_is_live or rec_ts > existing_7d_ts:
                     summary.limit_7d_pct = used_pct
                     summary.avail_7d_pct = avail
                     summary.limit_7d_is_live = True
@@ -951,6 +957,8 @@ class UsageCollector:
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
         latest_rl: tuple[float, dict[str, Any]] | None = None
+        all_5h_events: list[tuple[float, int]] = []
+        all_7d_events: list[tuple[float, int]] = []
 
         for path in rollout_files:
             valid_keys.add(str(path))
@@ -970,8 +978,10 @@ class UsageCollector:
             for ev in events:
                 if ev.timestamp >= cutoff_5h:
                     summary.window_5h_tokens += ev.total_tokens
+                    all_5h_events.append((ev.timestamp, ev.total_tokens))
                 if ev.timestamp >= cutoff_7d:
                     summary.window_7d_tokens += ev.total_tokens
+                    all_7d_events.append((ev.timestamp, ev.total_tokens))
                 if ev.timestamp >= cutoff_hist:
                     dk = _day_key(ev.timestamp)
                     summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
@@ -1038,6 +1048,10 @@ class UsageCollector:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
 
         now_ts = time.time()
+        rl_ts = latest_rl[0] if latest_rl is not None else 0.0
+        expired_r5: float | None = None
+        expired_r7: float | None = None
+
         if latest_rl is not None:
             rl_data = latest_rl[1]
             summary.tier = detect_openai_tier(self.home, rl_data)
@@ -1050,6 +1064,8 @@ class UsageCollector:
                     summary.avail_5h_pct = max(0.0, 100.0 - used5)
                     summary.limit_5h_is_live = True
                     summary.limit_5h_resets_at = r5
+                else:
+                    expired_r5 = r5
             secondary = rl_data.get("secondary")
             if isinstance(secondary, dict) and secondary.get("used_percent") is not None:
                 r7 = _parse_iso_timestamp(secondary.get("resets_at"))
@@ -1059,8 +1075,27 @@ class UsageCollector:
                     summary.avail_7d_pct = max(0.0, 100.0 - used7)
                     summary.limit_7d_is_live = True
                     summary.limit_7d_resets_at = r7
+                else:
+                    expired_r7 = r7
 
-        self._apply_live_cache_overrides(summary, now_ts)
+        # Also check if Orca recorded a recently expired 5h/7d reset boundary
+        orca_codex = self._read_orca_quota_cache().get("codex", {})
+        if orca_codex.get("5h") and orca_codex["5h"][2] and orca_codex["5h"][2] <= now_ts:
+            r5_o = orca_codex["5h"][2]
+            if expired_r5 is None or r5_o > expired_r5:
+                expired_r5 = r5_o
+        if orca_codex.get("7d") and orca_codex["7d"][2] and orca_codex["7d"][2] <= now_ts:
+            r7_o = orca_codex["7d"][2]
+            if expired_r7 is None or r7_o > expired_r7:
+                expired_r7 = r7_o
+
+        # Exclude pre-reset tokens once a 5h/7d block has expired
+        if expired_r5 is not None and not summary.limit_5h_is_live:
+            summary.window_5h_tokens = sum(tok for ts, tok in all_5h_events if ts >= expired_r5)
+        if expired_r7 is not None and not summary.limit_7d_is_live:
+            summary.window_7d_tokens = sum(tok for ts, tok in all_7d_events if ts >= expired_r7)
+
+        self._apply_live_cache_overrides(summary, now_ts, existing_5h_ts=rl_ts, existing_7d_ts=rl_ts)
         # If 5h/7d window already reset and no tokens were used since, show 100% left cleanly
         if summary.avail_5h_pct is None and summary.window_5h_tokens == 0:
             summary.limit_5h_pct = 0.0
