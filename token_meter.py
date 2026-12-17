@@ -40,6 +40,7 @@ from collectors import (
     format_tokens,
 )
 from icons import draw_provider_logo
+from tray import SystemTrayIcon
 from themes import (
     ANIMATION_STYLE_LABELS,
     ANIMATION_STYLES,
@@ -75,7 +76,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.6.0"
+APP_VERSION = "0.1.7.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -114,19 +115,33 @@ WARN_RED_DIM = "#7F1D1D"
 COLORBLIND_WARN_RED_DIM = "#6E2C00"
 
 
-def compute_quota_status_message(min_avail_5h: float | None) -> tuple[str, str]:
-    """Returns (coding_font_message, level) based on lowest 5h available % across visible providers."""
-    if min_avail_5h is None:
+def compute_quota_status_message(
+    provider_avails: list[tuple[str, float]],
+) -> tuple[str, str]:
+    """Returns (coding_font_message, level) from [(display_name, avail_5h_pct), ...] of visible providers."""
+    if not provider_avails:
         return ("Let's build", "high")
+
+    low_names = [name for name, pct in provider_avails if pct < 20.0]
+    if low_names:
+        if len(provider_avails) >= 2 and len(low_names) == len(provider_avails):
+            who = "All"
+        elif len(low_names) == 1:
+            who = low_names[0]
+        elif len(low_names) == 2:
+            who = f"{low_names[0]} and {low_names[1]}"
+        else:
+            who = ", ".join(low_names[:-1]) + f", and {low_names[-1]}"
+        return (f"{who} tokens near depletion. Wrap things up!", "critical")
+
+    min_avail_5h = min(pct for _, pct in provider_avails)
     if min_avail_5h > 90.0:
         return ("Let's build", "high")
     if min_avail_5h > 75.0:
         return ("build more", "good")
     if min_avail_5h > 50.0:
         return ("We still got millage!", "mid")
-    if min_avail_5h >= 20.0:
-        return ("We can still get through this", "low")
-    return ("Token % near depletion. Wrap things up!", "critical")
+    return ("We can still get through this", "low")
 
 OPACITY_STEPS = (0.96, 0.88, 0.76)
 REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
@@ -562,8 +577,8 @@ class AgentCard(tk.Frame):
             bg=palette.bg_card,
             highlightthickness=1,
             highlightbackground=palette.card_border,
-            padx=10,
-            pady=7,
+            padx=9,
+            pady=5,
         )
         self.agent_key = agent_key
         self.base_accent = accent
@@ -629,18 +644,18 @@ class AgentCard(tk.Frame):
 
         # Row 2 & 3: Separate 5h and Weekly (7d) bars
         self.bar_5h = WindowBarRow(self, "5h", accent, palette)
-        self.bar_5h.pack(fill="x", pady=(4, 1))
+        self.bar_5h.pack(fill="x", pady=(2, 1))
 
         self.bar_7d = WindowBarRow(self, "Wk", accent, palette)
-        self.bar_7d.pack(fill="x", pady=(1, 3))
+        self.bar_7d.pack(fill="x", pady=(1, 2))
 
         # Row 4: Per-model subscription breakdown chips
         self.models_frame = tk.Frame(self, bg=palette.bg_card)
-        self.models_frame.pack(fill="x", pady=(2, 0))
+        self.models_frame.pack(fill="x", pady=(1, 0))
 
         # Row 5: Reset time & countdown footer below the model dashboard
         self.reset_row = tk.Frame(self, bg=palette.bg_card)
-        self.reset_row.pack(fill="x", pady=(4, 0))
+        self.reset_row.pack(fill="x", pady=(2, 0))
 
         self.reset_5h_lbl = tk.Label(
             self.reset_row,
@@ -814,19 +829,19 @@ class AgentCard(tk.Frame):
                 child.destroy()
             self._model_chips.clear()
 
-            cols = 3
-            for c in range(cols):
-                self.models_frame.grid_columnconfigure(c, weight=1, uniform="mchip")
+            cols = 4 if len(keys) >= 4 else 3
+            for c in range(4):
+                self.models_frame.grid_columnconfigure(c, weight=1 if c < cols else 0, uniform="mchip" if c < cols else "")
 
             for idx, model_name in enumerate(keys):
                 r, c = divmod(idx, cols)
                 chip = tk.Frame(
                     self.models_frame,
                     bg=self._palette.bg_chip_dim,
-                    padx=5,
-                    pady=2,
+                    padx=4,
+                    pady=1,
                 )
-                chip.grid(row=r, column=c, sticky="ew", padx=2, pady=2)
+                chip.grid(row=r, column=c, sticky="ew", padx=1, pady=1)
                 mlbl = tk.Label(
                     chip,
                     text=model_name,
@@ -1007,6 +1022,16 @@ class TokenMeterApp:
             self._trigger_update_check(silent=True)
         self._sync_animation_loop()
         self.root.after(70, self._tick_eye_and_gauge)
+
+        # Windows hidden notification-area tray icon for instant bring-to-front
+        self._tray = SystemTrayIcon(
+            tooltip=f"Just a Token Meter v{APP_VERSION} — Click to show",
+            on_show=lambda: self._result_queue.put(("__tray_show__", None, None)),
+            on_toggle_compact=lambda: self._result_queue.put(("__tray_compact__", None, None)),
+            on_refresh=lambda: self._result_queue.put(("__tray_refresh__", None, None)),
+            on_quit=lambda: self._result_queue.put(("__tray_quit__", None, None)),
+        )
+        self._tray.start()
 
     def _bind_drag(self, widget: tk.Widget) -> None:
         widget.bind("<Button-1>", self._start_drag)
@@ -1421,7 +1446,7 @@ class TokenMeterApp:
         self.expanded_frame = tk.Frame(self.container, bg=self.palette.bg_root)
 
         self.tf_row = tk.Frame(self.expanded_frame, bg=self.palette.bg_root)
-        self.tf_row.pack(fill="x", pady=(7, 7))
+        self.tf_row.pack(fill="x", pady=(4, 4))
 
         tf_tips = {
             "5h": "Rolling last 5 hours token usage",
@@ -1482,9 +1507,9 @@ class TokenMeterApp:
         # Analytics section: Daily stacked bar / area chart + GitHub-style activity heatmap
         self.charts_container = tk.Frame(self.scroll_inner, bg=self.palette.bg_root)
         self.daily_chart = DailyStackedBarCard(self.charts_container, self.palette)
-        self.daily_chart.pack(fill="x", pady=(0, 6))
+        self.daily_chart.pack(fill="x", pady=(0, 4))
         self.heatmap_card = ActivityHeatmapCard(self.charts_container, self.palette)
-        self.heatmap_card.pack(fill="x", pady=(0, 6))
+        self.heatmap_card.pack(fill="x", pady=(0, 3))
         if self.show_charts:
             self.charts_container.pack(fill="x")
 
@@ -1493,8 +1518,8 @@ class TokenMeterApp:
         self._bind_drag(self.footer)
 
         # Coding-font quota status display above Total / Updated
-        self.status_banner_row = tk.Frame(self.footer, bg=self.palette.bg_card, padx=8, pady=3)
-        self.status_banner_row.pack(fill="x", pady=(0, 5))
+        self.status_banner_row = tk.Frame(self.footer, bg=self.palette.bg_card, padx=8, pady=2)
+        self.status_banner_row.pack(fill="x", pady=(0, 3))
         self._bind_drag(self.status_banner_row)
         self.status_banner_lbl = tk.Label(
             self.status_banner_row,
@@ -2639,10 +2664,26 @@ class TokenMeterApp:
         save_config(self.cfg)
         self.root.attributes("-alpha", OPACITY_STEPS[self.opacity_idx])
 
+    def _bring_to_front(self) -> None:
+        """Raises the widget above all other windows (even when PIN is off)."""
+        try:
+            self.root.deiconify()
+            self.root.attributes("-topmost", True)
+            self.root.lift()
+            self.root.focus_force()
+            if not self.always_on_top:
+                self.root.after(250, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
+
     def _quit(self) -> None:
         self.cfg["x"] = self.root.winfo_x()
         self.cfg["y"] = self.root.winfo_y()
         save_config(self.cfg)
+        try:
+            self._tray.stop()
+        except Exception:
+            pass
         self.root.destroy()
 
     def _arm_refresh_timer(self) -> None:
@@ -2751,6 +2792,16 @@ class TokenMeterApp:
                     self.trigger_refresh()
                 elif tf == "__update_done__":
                     self._on_update_result(summaries)
+                elif tf == "__tray_show__":
+                    self._bring_to_front()
+                elif tf == "__tray_compact__":
+                    self._toggle_compact()
+                    self._bring_to_front()
+                elif tf == "__tray_refresh__":
+                    self.trigger_refresh()
+                elif tf == "__tray_quit__":
+                    self._quit()
+                    return
                 elif err is not None:
                     self._on_data_error(err)
                 elif summaries is not None:
@@ -2924,7 +2975,7 @@ class TokenMeterApp:
             card = self.cards.get(s.agent)
             if card:
                 card.card_index = idx
-                card.pack(fill="x", pady=(0, 6))
+                card.pack(fill="x", pady=(0, 4))
             cp = self.compact_pills.get(s.agent)
             if cp:
                 cp["border"].pack(
@@ -2945,12 +2996,13 @@ class TokenMeterApp:
             text=f"Total ({TIMEFRAME_LABELS[self.timeframe]}): {format_tokens(grand_total)}"
         )
 
-        # Update coding-font quota status banner from minimum 5h available % across visible providers
-        avail_5h_vals = [
-            float(s.avail_5h_pct) for s in visible_summaries if s.avail_5h_pct is not None
+        # Update coding-font quota status banner from visible providers' 5h available %
+        provider_avails = [
+            (s.display_name, float(s.avail_5h_pct))
+            for s in visible_summaries
+            if s.avail_5h_pct is not None
         ]
-        min_avail = min(avail_5h_vals) if avail_5h_vals else None
-        msg, level = compute_quota_status_message(min_avail)
+        msg, level = compute_quota_status_message(provider_avails)
         self._banner_level = level
         warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
         warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED

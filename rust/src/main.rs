@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.6.0";
+const APP_VERSION: &str = "0.1.7.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -31,14 +31,43 @@ fn parse_version_tuple(tag: &str) -> Vec<u32> {
         .collect()
 }
 
-fn quota_status_message(min_avail_5h: Option<f32>) -> (&'static str, u8) {
-    match min_avail_5h {
-        None => ("Let's build", 0),
-        Some(v) if v > 90.0 => ("Let's build", 0),
-        Some(v) if v > 75.0 => ("build more", 1),
-        Some(v) if v > 50.0 => ("We still got millage!", 2),
-        Some(v) if v >= 20.0 => ("We can still get through this", 3),
-        Some(_) => ("Token % near depletion. Wrap things up!", 4),
+fn quota_status_message(provider_avails: &[(String, f32)]) -> (String, u8) {
+    if provider_avails.is_empty() {
+        return ("Let's build".into(), 0);
+    }
+    let low_names: Vec<&str> = provider_avails
+        .iter()
+        .filter(|(_, pct)| *pct < 20.0)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if !low_names.is_empty() {
+        let who = if provider_avails.len() >= 2 && low_names.len() == provider_avails.len() {
+            "All".to_string()
+        } else if low_names.len() == 1 {
+            low_names[0].to_string()
+        } else if low_names.len() == 2 {
+            format!("{} and {}", low_names[0], low_names[1])
+        } else {
+            format!(
+                "{}, and {}",
+                low_names[..low_names.len() - 1].join(", "),
+                low_names[low_names.len() - 1]
+            )
+        };
+        return (format!("{} tokens near depletion. Wrap things up!", who), 4);
+    }
+    let min_v = provider_avails
+        .iter()
+        .map(|(_, p)| *p)
+        .fold(f32::INFINITY, f32::min);
+    if min_v > 90.0 {
+        ("Let's build".into(), 0)
+    } else if min_v > 75.0 {
+        ("build more".into(), 1)
+    } else if min_v > 50.0 {
+        ("We still got millage!".into(), 2)
+    } else {
+        ("We can still get through this".into(), 3)
     }
 }
 
@@ -426,7 +455,7 @@ impl TokenMeterApp {
             ui.add_space(4.0);
 
             // Plot canvas
-            let desired = Vec2::new(ui.available_width(), 96.0);
+            let desired = Vec2::new(ui.available_width(), 74.0);
             let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
             let p = ui.painter();
             let pad_l = 32.0_f32;
@@ -1326,13 +1355,15 @@ impl eframe::App for TokenMeterApp {
                                 });
                             }
 
-                            // Proportional model highlight chips
+                            // Proportional model highlight chips (4 cols for >=4 models so OpenAI=1 row, Google=2 rows)
                             if self.show_models && !s.model_usage.is_empty() {
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
                                 let max_m = s.model_usage.iter().map(|(_, t)| *t).max().unwrap_or(0);
+                                let num_cols = if s.model_usage.len() >= 4 { 4 } else { 3 };
+                                let min_w = if num_cols == 4 { 72.0 } else { 96.0 };
                                 egui::Grid::new(format!("models_{}", s.agent))
-                                    .num_columns(3)
-                                    .spacing([4.0, 3.0])
+                                    .num_columns(num_cols)
+                                    .spacing([3.0, 2.0])
                                     .show(ui, |ui| {
                                         for (i, (mname, tok)) in s.model_usage.iter().enumerate() {
                                             let active = *tok > 0 && max_m > 0;
@@ -1359,7 +1390,7 @@ impl eframe::App for TokenMeterApp {
                                                 .stroke(stroke)
                                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                                 .show(ui, |ui| {
-                                                    ui.set_min_width(96.0);
+                                                    ui.set_min_width(min_w);
                                                     ui.horizontal(|ui| {
                                                         ui.label(
                                                             RichText::new(mname).size(10.0).color(
@@ -1388,7 +1419,7 @@ impl eframe::App for TokenMeterApp {
                                                         );
                                                     });
                                                 });
-                                            if (i + 1) % 3 == 0 {
+                                            if (i + 1) % num_cols == 0 {
                                                 ui.end_row();
                                             }
                                         }
@@ -1429,13 +1460,13 @@ impl eframe::App for TokenMeterApp {
                 });
 
             // Coding-font quota status banner above Total / Updated
-            let min_avail_5h = self
+            let provider_avails: Vec<(String, f32)> = self
                 .summaries
                 .iter()
                 .filter(|s| !self.hidden_providers.contains(&s.agent))
-                .filter_map(|s| s.avail_5h_pct)
-                .reduce(f32::min);
-            let (banner_msg, banner_lvl) = quota_status_message(min_avail_5h);
+                .filter_map(|s| s.avail_5h_pct.map(|p| (s.display_name.clone(), p)))
+                .collect();
+            let (banner_msg, banner_lvl) = quota_status_message(&provider_avails);
             let banner_col = match banner_lvl {
                 0 => {
                     if self.colorblind {
