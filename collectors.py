@@ -493,6 +493,10 @@ class UsageCollector:
                     "timeout": 15,
                 }
                 if sys.platform == "win32":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = 0  # SW_HIDE
+                    kwargs["startupinfo"] = si
                     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 proc = subprocess.run([agy_bin, "usage", "--json"], **kwargs)
                 if proc.returncode == 0 and proc.stdout.strip():

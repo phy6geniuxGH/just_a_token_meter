@@ -76,7 +76,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.8.0"
+APP_VERSION = "0.1.9.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -145,7 +145,44 @@ def compute_quota_status_message(
 
 OPACITY_STEPS = (0.96, 0.88, 0.76)
 REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
-ANIM_TICK_MS = 65
+ANIM_TICK_MS = 85
+
+
+def apply_window_rounding(win: tk.Tk | tk.Toplevel, small: bool = False) -> None:
+    """Applies smooth hardware-antialiased rounded corners on Windows 11 (DWM squircle)."""
+    if sys.platform != "win32":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        # DWMWA_WINDOW_CORNER_PREFERENCE = 33; DWMWCP_ROUND = 2 (~8px), DWMWCP_ROUNDSMALL = 3 (~4px)
+        pref = ctypes.c_int(3 if small else 2)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(33),
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+    except Exception:
+        pass
+
+
+def apply_concentric_round_rgn(widget: tk.Widget, radius: int = 5) -> None:
+    """Applies a concentric rounded corner clip region (Win32) to inner cards/panels."""
+    if sys.platform != "win32":
+        return
+    try:
+        w = widget.winfo_width()
+        h = widget.winfo_height()
+        if w < radius * 2 + 2 or h < radius * 2 + 2:
+            return
+        hwnd = widget.winfo_id()
+        d = radius * 2
+        rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d)
+        if rgn:
+            ctypes.windll.user32.SetWindowRgn(ctypes.c_void_p(hwnd), ctypes.c_void_p(rgn), True)
+    except Exception:
+        pass
 
 
 def load_config() -> dict[str, Any]:
@@ -678,6 +715,7 @@ class AgentCard(tk.Frame):
         attach_tooltip(self.reset_7d_lbl, "Next weekly (7-day) window reset time and remaining duration")
 
         self._bind_interactive_tree(self)
+        self.bind("<Configure>", lambda _e: apply_concentric_round_rgn(self, radius=5), add="+")
 
     def _bind_interactive_tree(self, widget: tk.Widget) -> None:
         widget.bind("<Enter>", self._on_hover_enter, add="+")
@@ -1002,6 +1040,7 @@ class TokenMeterApp:
         self._apply_theme(self.palette)
         self._apply_mode()
         self._position_window()
+        apply_window_rounding(self.root, small=False)
 
         self.root.bind("<Button-3>", self._show_context_menu)
         if sys.platform == "darwin":
@@ -1381,9 +1420,9 @@ class TokenMeterApp:
 
         self.cap_btn = self._make_icon_btn(
             self.ctrl_frame,
-            "CAP▾",
+            "OPT▾",
             self._open_budgets_dialog,
-            tooltip="Set 5h & Weekly token budgets for % available",
+            tooltip="Options: token caps, Live CLI Sync & update checks",
             small=True,
         )
         self.cap_btn.pack(side="left")
@@ -1536,8 +1575,10 @@ class TokenMeterApp:
         self.charts_container = tk.Frame(self.scroll_inner, bg=self.palette.bg_root)
         self.daily_chart = DailyStackedBarCard(self.charts_container, self.palette)
         self.daily_chart.pack(fill="x", pady=(0, 4))
+        self.daily_chart.bind("<Configure>", lambda _e: apply_concentric_round_rgn(self.daily_chart, radius=5), add="+")
         self.heatmap_card = ActivityHeatmapCard(self.charts_container, self.palette)
         self.heatmap_card.pack(fill="x", pady=(0, 3))
+        self.heatmap_card.bind("<Configure>", lambda _e: apply_concentric_round_rgn(self.heatmap_card, radius=5), add="+")
         if self.show_charts:
             self.charts_container.pack(fill="x")
 
@@ -1548,6 +1589,7 @@ class TokenMeterApp:
         # Coding-font quota status display above Total / Updated
         self.status_banner_row = tk.Frame(self.footer, bg=self.palette.bg_card, padx=8, pady=2)
         self.status_banner_row.pack(fill="x", pady=(0, 3))
+        self.status_banner_row.bind("<Configure>", lambda _e: apply_concentric_round_rgn(self.status_banner_row, radius=4), add="+")
         self._bind_drag(self.status_banner_row)
         self.status_banner_lbl = tk.Label(
             self.status_banner_row,
@@ -1614,6 +1656,17 @@ class TokenMeterApp:
             font=("Segoe UI", 8),
         )
         self.status_lbl.pack(side="right", padx=(0, 6))
+
+        self.version_lbl = tk.Label(
+            self.footer_bottom,
+            text=f"v{APP_VERSION}",
+            bg=self.palette.bg_root,
+            fg=self.palette.text_dim,
+            font=("Consolas", 7),
+        )
+        self.version_lbl.pack(side="left", expand=True)
+        self._bind_drag(self.version_lbl)
+        attach_tooltip(self.version_lbl, f"Just a Token Meter v{APP_VERSION}")
 
     def _build_context_menu(self) -> None:
         self.menu = tk.Menu(
@@ -1855,6 +1908,7 @@ class TokenMeterApp:
         self.status_banner_row.config(bg=palette.bg_card)
         self.status_banner_lbl.config(bg=palette.bg_card)
         self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
+        self.version_lbl.config(bg=palette.bg_root, fg=palette.text_dim)
         self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
 
         self._draw_gauge_icon()
@@ -1897,25 +1951,41 @@ class TokenMeterApp:
         if mode == "animated":
             self._anim_job = self.root.after(ANIM_TICK_MS, self._tick_animation)
         elif mode == "backgrounds":
-            self._bg_job = self.root.after(55, self._tick_background_scene)
+            self._bg_job = self.root.after(65, self._tick_background_scene)
+
+    def _apply_accent_frame(self, palette: ThemePalette) -> None:
+        """Lightweight flicker-free accent update for Animated & Day-to-Night ticks (no chart/heatmap rebuild)."""
+        self.palette = palette
+        self.root.configure(bg=palette.border)
+        self.models_btn.config(fg=palette.accent if self.show_models else palette.text_muted)
+        self.viz_btn.config(fg=palette.accent if self.show_charts else palette.text_muted)
+        self.pin_btn.config(fg=palette.accent if self.always_on_top else palette.text_muted)
+        self._draw_top_strip()
+        self._draw_gauge_icon()
+        for card in self.cards.values():
+            card._palette = palette
+            card.bar_5h._palette = palette
+            card.bar_7d._palette = palette
+            card.bar_5h._redraw()
+            card.bar_7d._redraw()
 
     def _tick_background_scene(self) -> None:
         self._bg_job = None
         if self.theme_cfg.get("mode") != "backgrounds":
             return
-        self._bg_time += 0.055
+        self._bg_time += 0.065
         self.scenic_banner.render(self._bg_time)
-        if self.theme_cfg.get("bg_scene") == "day_night" and int(self._bg_time * 10) % 4 == 0:
-            self._anim_phase = (self._bg_time * 0.055) % 1.0
-            self._apply_theme(resolve_palette(self.theme_cfg, self._anim_phase))
-        self._bg_job = self.root.after(55, self._tick_background_scene)
+        if self.theme_cfg.get("bg_scene") == "day_night" and int(self._bg_time * 10) % 5 == 0:
+            self._anim_phase = (self._bg_time * 0.045) % 1.0
+            self._apply_accent_frame(resolve_palette(self.theme_cfg, self._anim_phase))
+        self._bg_job = self.root.after(65, self._tick_background_scene)
 
     def _tick_animation(self) -> None:
         self._anim_job = None
         if self.theme_cfg.get("mode") != "animated":
             return
-        self._anim_phase = (self._anim_phase + 0.012) % 1.0
-        self._apply_theme(resolve_palette(self.theme_cfg, self._anim_phase))
+        self._anim_phase = (self._anim_phase + 0.010) % 1.0
+        self._apply_accent_frame(resolve_palette(self.theme_cfg, self._anim_phase))
         self._anim_job = self.root.after(ANIM_TICK_MS, self._tick_animation)
 
     def _close_dropdowns(self) -> None:
@@ -1944,6 +2014,7 @@ class TokenMeterApp:
         if y + dh > wb - 4:
             y = max(wt + 4, anchor_widget.winfo_rooty() - dh - 6)
         win.geometry(f"+{x}+{y}")
+        apply_window_rounding(win, small=True)
 
     def _open_theme_dialog(self) -> None:
         if self._theme_win is not None and self._theme_win.winfo_exists():
@@ -2314,6 +2385,7 @@ class TokenMeterApp:
             self.menu.grab_release()
 
     def _fit_window(self) -> None:
+        self.scroll_inner.update_idletasks()
         self.root.update_idletasks()
         wl, wt, wr, wb = get_work_area(self.root)
         work_h = max(320, wb - wt - 16)
@@ -2328,7 +2400,8 @@ class TokenMeterApp:
                 + self.header.winfo_reqheight()
                 + self.tf_row.winfo_reqheight()
                 + self.footer.winfo_reqheight()
-                + 42
+                + (self.scenic_banner.winfo_reqheight() + 4 if self.scenic_banner.winfo_ismapped() else 0)
+                + 38
             )
             inner_h = self.scroll_inner.winfo_reqheight()
             natural_h = chrome_h + inner_h
@@ -2346,6 +2419,8 @@ class TokenMeterApp:
             y = wt + 4
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+        if not self.compact and natural_h <= h + 4:
+            self.scroll_canvas.yview_moveto(0.0)
 
     def _apply_mode(self) -> None:
         if self.compact:
@@ -2398,8 +2473,10 @@ class TokenMeterApp:
             fg=self.palette.accent if self.show_models else self.palette.text_muted
         )
         if not self.compact:
+            self._custom_height = None
             for card in self.cards.values():
                 card.set_models_visible(self.show_models)
+            self.scroll_canvas.yview_moveto(0.0)
             self._fit_window()
 
     def _toggle_charts(self) -> None:
@@ -2410,12 +2487,14 @@ class TokenMeterApp:
             fg=self.palette.accent if self.show_charts else self.palette.text_muted
         )
         if not self.compact:
+            self._custom_height = None
             if self.show_charts:
                 if not self.charts_container.winfo_ismapped():
                     self.charts_container.pack(fill="x")
             else:
                 if self.charts_container.winfo_ismapped():
                     self.charts_container.pack_forget()
+            self.scroll_canvas.yview_moveto(0.0)
             self._fit_window()
 
     def _open_budgets_dialog(self) -> None:
