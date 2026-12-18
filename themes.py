@@ -176,6 +176,48 @@ def hsv_hex(h: float, s: float = 0.78, v: float = 0.94) -> str:
     return rgb_to_hex((round(r * 255), round(g * 255), round(b * 255)))
 
 
+def relative_luminance(hex_color: str) -> float:
+    """Computes WCAG 2.1 relative luminance in [0.0, 1.0] for an sRGB hex color."""
+    r, g, b = hex_to_rgb(hex_color)
+    channels = []
+    for c in (r / 255.0, g / 255.0, b / 255.0):
+        channels.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(c1: str, c2: str) -> float:
+    """Returns WCAG 2.1 contrast ratio in [1.0, 21.0] between two hex colors."""
+    l1 = relative_luminance(c1)
+    l2 = relative_luminance(c2)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def ensure_contrast(fg: str, bg: str, min_ratio: float = 4.5) -> str:
+    """Adjusts `fg` lightness toward light or dark until WCAG contrast against `bg` >= `min_ratio`."""
+    if contrast_ratio(fg, bg) >= min_ratio:
+        return fg
+    target = "#F1F5F9" if relative_luminance(bg) < 0.35 else "#0F172A"
+    if contrast_ratio(target, bg) < min_ratio:
+        target = "#FFFFFF" if relative_luminance(bg) < 0.35 else "#000000"
+    lo, hi = 0.0, 1.0
+    best = target
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        cand = blend_hex(fg, target, mid)
+        if contrast_ratio(cand, bg) >= min_ratio:
+            best = cand
+            hi = mid
+        else:
+            lo = mid
+    return best
+
+
+def pick_readable_fg(bg: str) -> str:
+    """Picks high-contrast dark or light foreground text for a given background swatch."""
+    return "#0B1018" if contrast_ratio("#0B1018", bg) >= contrast_ratio("#F8FAFC", bg) else "#F8FAFC"
+
+
 def sample_directional_t(direction: str, nx: float, ny: float) -> float:
     """Computes normalized gradient position t in [0, 1] for (nx, ny) in [0, 1]^2."""
     if direction == "vertical":
@@ -225,6 +267,7 @@ class ThemePalette:
     card_border: str
     accent: str
     accent2: str
+    accent_fg: str = "#38BDF8"
     text_primary: str = "#F1F5F9"
     text_secondary: str = "#94A3B8"
     text_muted: str = "#64748B"
@@ -251,7 +294,22 @@ def default_theme_config() -> dict[str, Any]:
     }
 
 
+def _finalize_palette(p: ThemePalette) -> ThemePalette:
+    """Guarantees WCAG-safe readability for foreground accents, text, and borders on any theme color."""
+    p.accent_fg = ensure_contrast(p.accent, p.bg_root, min_ratio=4.8)
+    p.border = ensure_contrast(p.border, p.bg_root, min_ratio=2.4)
+    p.card_border = ensure_contrast(p.card_border, p.bg_card, min_ratio=1.55)
+    p.text_primary = ensure_contrast(p.text_primary, p.bg_card, min_ratio=7.0)
+    p.text_secondary = ensure_contrast(p.text_secondary, p.bg_card, min_ratio=4.5)
+    p.text_muted = ensure_contrast(p.text_muted, p.bg_card, min_ratio=3.2)
+    return p
+
+
 def resolve_palette(theme_cfg: dict[str, Any], phase: float = 0.0) -> ThemePalette:
+    return _finalize_palette(_resolve_palette_raw(theme_cfg, phase))
+
+
+def _resolve_palette_raw(theme_cfg: dict[str, Any], phase: float = 0.0) -> ThemePalette:
     """Resolves the active ThemePalette from config (and animation phase in [0, 1))."""
     cfg = default_theme_config()
     if isinstance(theme_cfg, dict):

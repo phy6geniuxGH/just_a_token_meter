@@ -19,6 +19,7 @@ import pathlib
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.request
 import webbrowser
@@ -58,6 +59,9 @@ from themes import (
     ThemePalette,
     blend_hex,
     default_theme_config,
+    ensure_contrast,
+    hex_to_rgb,
+    pick_readable_fg,
     provider_color,
     resolve_palette,
     sample_directional_t,
@@ -76,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.9.0"
+APP_VERSION = "0.1.10.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -115,24 +119,45 @@ WARN_RED_DIM = "#7F1D1D"
 COLORBLIND_WARN_RED_DIM = "#6E2C00"
 
 
+def _join_names(names: list[str]) -> str:
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} and {names[1]}"
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
 def compute_quota_status_message(
     provider_avails: list[tuple[str, float]],
+    recently_refreshed: list[str] | None = None,
 ) -> tuple[str, str]:
     """Returns (coding_font_message, level) from [(display_name, avail_5h_pct), ...] of visible providers."""
+    refreshed = [n for n in (recently_refreshed or []) if n]
     if not provider_avails:
+        if refreshed:
+            return (f"{_join_names(refreshed)} has just refreshed — ready to use!", "refreshed")
         return ("Let's build", "high")
 
     low_names = [name for name, pct in provider_avails if pct < 20.0]
     if low_names:
         if len(provider_avails) >= 2 and len(low_names) == len(provider_avails):
             who = "All"
-        elif len(low_names) == 1:
-            who = low_names[0]
-        elif len(low_names) == 2:
-            who = f"{low_names[0]} and {low_names[1]}"
         else:
-            who = ", ".join(low_names[:-1]) + f", and {low_names[-1]}"
+            who = _join_names(low_names)
+        alt_refreshed = [n for n in refreshed if n not in low_names]
+        if alt_refreshed:
+            return (
+                f"{who} near depletion — {_join_names(alt_refreshed)} just refreshed, switch over!",
+                "critical",
+            )
         return (f"{who} tokens near depletion. Wrap things up!", "critical")
+
+    if refreshed:
+        if len(provider_avails) >= 2 and len(refreshed) >= len(provider_avails):
+            return ("All quotas just refreshed to 100% — let's build!", "refreshed")
+        if len(refreshed) == 1:
+            return (f"{refreshed[0]} has just refreshed to 100% — ready to use!", "refreshed")
+        return (f"{_join_names(refreshed)} just refreshed to 100% — ready to use!", "refreshed")
 
     min_avail_5h = min(pct for _, pct in provider_avails)
     if min_avail_5h > 90.0:
@@ -148,8 +173,10 @@ REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
 ANIM_TICK_MS = 85
 
 
-def apply_window_rounding(win: tk.Tk | tk.Toplevel, small: bool = False) -> None:
-    """Applies smooth hardware-antialiased rounded corners on Windows 11 (DWM squircle)."""
+def apply_window_rounding(
+    win: tk.Tk | tk.Toplevel, small: bool = False, border_hex: str | None = None
+) -> None:
+    """Applies smooth hardware-antialiased rounded corners and native border tint on Windows 11."""
     if sys.platform != "win32":
         return
     try:
@@ -163,6 +190,16 @@ def apply_window_rounding(win: tk.Tk | tk.Toplevel, small: bool = False) -> None
             ctypes.byref(pref),
             ctypes.sizeof(pref),
         )
+        if border_hex:
+            r, g, b = hex_to_rgb(border_hex)
+            colorref = ctypes.c_uint((b << 16) | (g << 8) | r)
+            # DWMWA_BORDER_COLOR = 34
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(34),
+                ctypes.byref(colorref),
+                ctypes.sizeof(colorref),
+            )
     except Exception:
         pass
 
@@ -195,6 +232,8 @@ def load_config() -> dict[str, Any]:
         "compact": False,
         "show_models": True,
         "show_charts": True,
+        "bar_mode": "left",
+        "dashboard_style": "limits",
         "opacity_idx": 0,
         "refresh_ms": 3000,
         "custom_limits": {
@@ -436,8 +475,52 @@ def attach_tooltip(widget: tk.Widget, text: str) -> HoverTooltip:
     return HoverTooltip(widget, text)
 
 
+def is_recently_refreshed_5h(
+    avail_5h_pct: float | None,
+    resets_5h_at: float | None,
+    now_ts: float,
+    prev_avail: float | None = None,
+    prev_reset: float | None = None,
+    last_refreshed_at: float | None = None,
+) -> tuple[bool, float | None]:
+    """Determines whether a provider's 5h quota recently refreshed to 100%.
+
+    Returns (is_refreshed, updated_refreshed_timestamp).
+    """
+    if avail_5h_pct is None:
+        return (False, None)
+    avail = max(0.0, min(100.0, float(avail_5h_pct)))
+    if avail < 95.0:
+        return (False, None)
+
+    refreshed_ts = last_refreshed_at
+    if avail >= 99.5:
+        jumped_up = prev_avail is not None and prev_avail < 95.0
+        window_rolled = (
+            prev_reset is not None
+            and resets_5h_at is not None
+            and (resets_5h_at - prev_reset) > 60.0
+        )
+        just_started_window = (
+            resets_5h_at is not None
+            and 16800.0 <= (resets_5h_at - now_ts) <= 18300.0
+        )
+        if jumped_up or window_rolled or (just_started_window and refreshed_ts is None):
+            refreshed_ts = now_ts
+
+    if refreshed_ts is not None and (now_ts - refreshed_ts) <= 900.0:
+        return (True, refreshed_ts)
+    if (
+        avail >= 99.5
+        and resets_5h_at is not None
+        and 16800.0 <= (resets_5h_at - now_ts) <= 18300.0
+    ):
+        return (True, refreshed_ts or now_ts)
+    return (False, None)
+
+
 class WindowBarRow(tk.Frame):
-    """Single horizontal limit/usage meter row (e.g., 5h or Weekly)."""
+    """Single horizontal limit/usage meter row supporting Classic & modern Limits dashboard styles."""
 
     def __init__(
         self,
@@ -445,21 +528,40 @@ class WindowBarRow(tk.Frame):
         label: str,
         accent: str,
         palette: ThemePalette,
+        window_secs: float = 18000.0,
+        bar_mode: str = "left",
+        dashboard_style: str = "limits",
+        on_toggle_bar_mode: Any = None,
     ) -> None:
         super().__init__(master, bg=palette.bg_card)
+        self.label_short = label
+        self.label_long = "5-hour" if label == "5h" else ("Weekly" if label == "Wk" else label)
+        self.window_secs = max(60.0, float(window_secs))
         self.accent = accent
         self._palette = palette
+        self._bar_mode = bar_mode if bar_mode in ("left", "used") else "left"
+        self._dashboard_style = dashboard_style if dashboard_style in ("classic", "limits") else "limits"
+        self._on_toggle_bar_mode = on_toggle_bar_mode
+
         self._ratio = 0.0
+        self._avail_pct: float | None = None
+        self._tokens: int = 0
+        self._share_denom: int = 0
+        self._is_live: bool = False
+        self._resets_at: float | None = None
         self._warn_color: str | None = None
         self._is_critical: bool = False
         self._flash_color: str | None = None
         self._row_bg = palette.bg_card
+        self._sub_bg = blend_hex(palette.bg_root, palette.bg_card, 0.45)
         self._grad_y = 0.5
 
-        self.grid_columnconfigure(1, weight=1)
+        # --- Classic compact 1-line row ---
+        self.classic_frame = tk.Frame(self, bg=palette.bg_card)
+        self.classic_frame.grid_columnconfigure(1, weight=1)
 
         self.tag_lbl = tk.Label(
-            self,
+            self.classic_frame,
             text=label,
             width=3,
             anchor="w",
@@ -470,9 +572,9 @@ class WindowBarRow(tk.Frame):
         self.tag_lbl.grid(row=0, column=0, sticky="w")
 
         self.canvas = tk.Canvas(
-            self,
+            self.classic_frame,
             width=60,
-            height=5,
+            height=6,
             bg=palette.bg_bar_track,
             highlightthickness=0,
         )
@@ -480,14 +582,106 @@ class WindowBarRow(tk.Frame):
         self.canvas.bind("<Configure>", self._redraw)
 
         self.val_lbl = tk.Label(
-            self,
+            self.classic_frame,
             text="0",
             anchor="e",
             bg=palette.bg_card,
             fg=palette.text_secondary,
             font=("Consolas", 8),
+            cursor="hand2",
         )
         self.val_lbl.grid(row=0, column=2, sticky="e")
+        self.val_lbl.bind("<Button-1>", self._handle_mode_click)
+        attach_tooltip(self.val_lbl, "Click to switch between % left and % used")
+
+        # --- Modern Limits dashboard sub-card ---
+        self.limits_frame = tk.Frame(
+            self,
+            bg=self._sub_bg,
+            highlightthickness=1,
+            highlightbackground=palette.card_border,
+            padx=8,
+            pady=5,
+        )
+        self.limits_frame.grid_columnconfigure(1, weight=1)
+
+        self.lim_left = tk.Frame(self.limits_frame, bg=self._sub_bg, width=92)
+        self.lim_left.grid(row=0, column=0, sticky="nsw", padx=(0, 8))
+        self.lim_left.grid_propagate(False)
+
+        self.lim_title_lbl = tk.Label(
+            self.lim_left,
+            text=self.label_long,
+            anchor="w",
+            bg=self._sub_bg,
+            fg=palette.text_secondary,
+            font=("Segoe UI", 8),
+        )
+        self.lim_title_lbl.pack(anchor="w")
+
+        self.lim_pct_row = tk.Frame(self.lim_left, bg=self._sub_bg, cursor="hand2")
+        self.lim_pct_row.pack(anchor="w", fill="x")
+        self.lim_pct_lbl = tk.Label(
+            self.lim_pct_row,
+            text="—",
+            anchor="w",
+            bg=self._sub_bg,
+            fg=palette.text_primary,
+            font=("Segoe UI", 12, "bold"),
+            cursor="hand2",
+        )
+        self.lim_pct_lbl.pack(side="left")
+        self.lim_mode_lbl = tk.Label(
+            self.lim_pct_row,
+            text=" left",
+            anchor="sw",
+            bg=self._sub_bg,
+            fg=palette.text_muted,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        )
+        self.lim_mode_lbl.pack(side="left", pady=(3, 0))
+        for w in (self.lim_pct_row, self.lim_pct_lbl, self.lim_mode_lbl):
+            w.bind("<Button-1>", self._handle_mode_click)
+            attach_tooltip(w, "Click to switch between % left and % used")
+
+        self.lim_canvas = tk.Canvas(
+            self.limits_frame,
+            width=120,
+            height=22,
+            bg=self._sub_bg,
+            highlightthickness=0,
+        )
+        self.lim_canvas.grid(row=0, column=1, sticky="ew", pady=(4, 0))
+        self.lim_canvas.bind("<Configure>", self._redraw)
+
+        self._apply_style_layout()
+
+    def _handle_mode_click(self, _event: tk.Event[Any]) -> None:
+        if self._on_toggle_bar_mode:
+            self._on_toggle_bar_mode()
+
+    def _apply_style_layout(self) -> None:
+        if self._dashboard_style == "limits":
+            self.classic_frame.pack_forget()
+            if not self.limits_frame.winfo_ismapped():
+                self.limits_frame.pack(fill="x", pady=1)
+        else:
+            self.limits_frame.pack_forget()
+            if not self.classic_frame.winfo_ismapped():
+                self.classic_frame.pack(fill="x")
+
+    def set_display_options(self, bar_mode: str, dashboard_style: str) -> None:
+        self._bar_mode = bar_mode if bar_mode in ("left", "used") else "left"
+        self._dashboard_style = dashboard_style if dashboard_style in ("classic", "limits") else "limits"
+        self._apply_style_layout()
+        self.update_bar(
+            tokens=self._tokens,
+            share_denominator=self._share_denom,
+            avail_pct=self._avail_pct,
+            is_live=self._is_live,
+            resets_at=self._resets_at,
+        )
 
     def apply_theme(
         self, palette: ThemePalette, row_bg: str, grad_y: float = 0.5, accent_override: str | None = None
@@ -496,14 +690,27 @@ class WindowBarRow(tk.Frame):
         if accent_override:
             self.accent = accent_override
         self._row_bg = row_bg
+        self._sub_bg = blend_hex(palette.bg_root, row_bg, 0.35)
         self._grad_y = grad_y
         self.config(bg=row_bg)
+        self.classic_frame.config(bg=row_bg)
         self.tag_lbl.config(bg=row_bg, fg=palette.text_muted)
         self.canvas.config(bg=palette.bg_bar_track)
         if self._warn_color:
             self.val_lbl.config(bg=row_bg, fg=self._warn_color)
         else:
             self.val_lbl.config(bg=row_bg, fg=palette.text_primary)
+
+        self.limits_frame.config(bg=self._sub_bg, highlightbackground=palette.card_border)
+        self.lim_left.config(bg=self._sub_bg)
+        self.lim_title_lbl.config(bg=self._sub_bg, fg=palette.text_secondary)
+        self.lim_pct_row.config(bg=self._sub_bg)
+        self.lim_pct_lbl.config(
+            bg=self._sub_bg,
+            fg=self._warn_color if self._warn_color else palette.text_primary,
+        )
+        self.lim_mode_lbl.config(bg=self._sub_bg, fg=palette.text_muted)
+        self.lim_canvas.config(bg=self._sub_bg)
         self._redraw()
 
     def set_flash_color(self, color: str) -> None:
@@ -511,9 +718,50 @@ class WindowBarRow(tk.Frame):
             return
         self._flash_color = color
         self.val_lbl.config(fg=color)
+        self.lim_pct_lbl.config(fg=color)
         self._redraw()
 
+    def _compute_pace_fraction(self) -> float | None:
+        if self._resets_at is None:
+            return None
+        rem = self._resets_at - time.time()
+        if rem < 0 or rem > self.window_secs * 1.15:
+            return None
+        left_frac = max(0.0, min(1.0, rem / self.window_secs))
+        return left_frac if self._bar_mode == "left" else (1.0 - left_frac)
+
+    def _draw_rounded_rect(
+        self, c: tk.Canvas, x0: float, y0: float, x1: float, y1: float, r: float, fill: str, outline: str = ""
+    ) -> None:
+        if x1 - x0 <= 1 or y1 - y0 <= 1:
+            return
+        r = max(0.0, min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5))
+        if r < 1.0:
+            c.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline)
+            return
+        pts = [
+            x0 + r, y0,
+            x1 - r, y0,
+            x1, y0,
+            x1, y0 + r,
+            x1, y1 - r,
+            x1, y1,
+            x1 - r, y1,
+            x0 + r, y1,
+            x0, y1,
+            x0, y1 - r,
+            x0, y0 + r,
+            x0, y0,
+        ]
+        c.create_polygon(pts, smooth=True, fill=fill, outline=outline)
+
     def _redraw(self, _event: tk.Event[Any] | None = None) -> None:
+        if self._dashboard_style == "limits":
+            self._redraw_limits()
+        else:
+            self._redraw_classic()
+
+    def _redraw_classic(self) -> None:
         w = max(1, self.canvas.winfo_width())
         fill_w = int(w * self._ratio)
         if self._ratio > 0 and fill_w < 3:
@@ -523,7 +771,7 @@ class WindowBarRow(tk.Frame):
         if fill_w > 0:
             active_warn = (self._flash_color or self._warn_color) if self._is_critical else self._warn_color
             if active_warn:
-                self.canvas.create_rectangle(0, 0, fill_w, 5, fill=active_warn, outline="")
+                self.canvas.create_rectangle(0, 0, fill_w, 6, fill=active_warn, outline="")
             elif self._palette.use_gradient:
                 steps = min(20, max(4, fill_w // 8))
                 seg_w = fill_w / steps
@@ -533,16 +781,77 @@ class WindowBarRow(tk.Frame):
                     nx = (i + 0.5) / steps
                     t = sample_directional_t(self._palette.gradient_dir, nx, self._grad_y)
                     c = blend_hex(self._palette.accent, self._palette.accent2, t)
-                    self.canvas.create_rectangle(x0, 0, min(fill_w, x1), 5, fill=c, outline="")
+                    self.canvas.create_rectangle(x0, 0, min(fill_w, x1), 6, fill=c, outline="")
             else:
-                self.canvas.create_rectangle(0, 0, fill_w, 5, fill=self.accent, outline="")
+                self.canvas.create_rectangle(0, 0, fill_w, 6, fill=self.accent, outline="")
 
-        # Visual cues: crisp unlabeled 20% and 50% vertical reference ticks
         if w >= 20:
             tick_col = blend_hex(self._palette.bg_bar_track, "#FFFFFF", 0.45)
-            for frac in (0.20, 0.50):
+            ticks = (0.20, 0.50) if self._bar_mode == "left" else (0.50, 0.80)
+            for frac in ticks:
                 tx = max(1, min(w - 2, int(round(w * frac))))
-                self.canvas.create_line(tx, 0, tx, 5, fill=tick_col, width=1)
+                self.canvas.create_line(tx, 0, tx, 6, fill=tick_col, width=1)
+
+    def _redraw_limits(self) -> None:
+        c = self.lim_canvas
+        w = max(24, c.winfo_width())
+        h = 22
+        y0, y1 = 2, h - 2
+        c.delete("all")
+
+        track_bg = blend_hex(self._palette.bg_root, self._palette.bg_bar_track, 0.55)
+        hatch_col = blend_hex(track_bg, "#FFFFFF", 0.11)
+        self._draw_rounded_rect(c, 0, y0, w, y1, 4, fill=track_bg)
+
+        # Diagonal hatched stripes across unfilled track (signature Limits look)
+        step = 6
+        bar_h = y1 - y0
+        for sx in range(-bar_h, w + bar_h, step):
+            x_a = max(2, sx)
+            x_b = min(w - 2, sx + bar_h)
+            if x_b > x_a:
+                ya = y1 - (x_a - sx)
+                yb = y1 - (x_b - sx)
+                c.create_line(x_a, ya, x_b, yb, fill=hatch_col, width=1)
+
+        # Solid fill bar
+        fill_w = int(round(w * max(0.0, min(1.0, self._ratio))))
+        if self._ratio > 0 and fill_w < 5:
+            fill_w = 5
+        if fill_w > 0:
+            active_warn = (self._flash_color or self._warn_color) if self._is_critical else self._warn_color
+            if active_warn:
+                fill_col = active_warn
+            elif self._palette.use_gradient:
+                t = sample_directional_t(self._palette.gradient_dir, 0.5, self._grad_y)
+                fill_col = blend_hex(self._palette.accent, self._palette.accent2, t)
+            else:
+                # Subtle muted-rich tone matching the sleek Limits dashboard look
+                fill_col = blend_hex(self.accent, self._palette.bg_card, 0.18)
+            self._draw_rounded_rect(c, 0, y0, fill_w, y1, 4, fill=fill_col)
+
+        # Vertical crisp white time-pace marker
+        pace_frac = self._compute_pace_fraction()
+        if pace_frac is not None and w >= 36:
+            px = max(3, min(w - 3, int(round(w * pace_frac))))
+            c.create_line(px, y0 + 1, px, y1 - 1, fill="#F8FAFC", width=2)
+
+        # Reset countdown pill embedded on right end of the bar
+        eta = format_reset_countdown(self._resets_at)
+        if eta and w >= 72:
+            pill_txt = f"↻ {eta}"
+            pill_w = min(w - 10, max(44, len(pill_txt) * 6 + 10))
+            px0 = w - pill_w - 3
+            px1 = w - 3
+            pill_bg = blend_hex(self._palette.bg_root, "#000000", 0.35)
+            self._draw_rounded_rect(c, px0, y0 + 2, px1, y1 - 2, 3, fill=pill_bg, outline=self._palette.card_border)
+            c.create_text(
+                (px0 + px1) * 0.5,
+                (y0 + y1) * 0.5,
+                text=pill_txt,
+                fill=self._palette.text_secondary,
+                font=("Consolas", 7),
+            )
 
     def update_bar(
         self,
@@ -550,13 +859,25 @@ class WindowBarRow(tk.Frame):
         share_denominator: int,
         avail_pct: float | None,
         is_live: bool,
+        resets_at: float | None = None,
     ) -> None:
+        self._tokens = tokens
+        self._share_denom = share_denominator
+        self._avail_pct = avail_pct
+        self._is_live = is_live
+        self._resets_at = resets_at
+
         tok_str = format_tokens(tokens)
         warn_red = COLORBLIND_WARN_RED if self._palette.colorblind else WARN_RED
         warn_amber = COLORBLIND_WARN_AMBER if self._palette.colorblind else WARN_AMBER
+
         if avail_pct is not None:
             avail = max(0.0, min(100.0, float(avail_pct)))
-            self._ratio = avail / 100.0
+            used = max(0.0, min(100.0, 100.0 - avail))
+            display_pct = avail if self._bar_mode == "left" else used
+            mode_word = "left" if self._bar_mode == "left" else "used"
+            self._ratio = display_pct / 100.0
+
             if avail < 20.0:
                 self._is_critical = True
                 self._warn_color = warn_red
@@ -579,10 +900,25 @@ class WindowBarRow(tk.Frame):
                 else (self._warn_color if self._warn_color else self._palette.text_primary)
             )
             self.val_lbl.config(
-                text=f"{alert_prefix}{prefix}{avail:.0f}% left ({tok_str})",
+                text=f"{alert_prefix}{prefix}{display_pct:.0f}% {mode_word} ({tok_str})",
                 fg=disp_col,
                 font=("Consolas", 8, "bold") if avail < 20.0 else ("Consolas", 8),
             )
+
+            # Pace arrow cue for Limits dashboard
+            pace_frac = self._compute_pace_fraction()
+            pace_arrow = ""
+            if pace_frac is not None:
+                diff = (self._ratio - pace_frac) if self._bar_mode == "left" else (pace_frac - self._ratio)
+                if diff > 0.08:
+                    pace_arrow = " ↘"
+                elif diff < -0.08:
+                    pace_arrow = " ↗"
+                else:
+                    pace_arrow = " →"
+            self.lim_title_lbl.config(text=f"{self.label_long} · {tok_str}")
+            self.lim_pct_lbl.config(text=f"{alert_prefix}{prefix}{display_pct:.0f}%", fg=disp_col)
+            self.lim_mode_lbl.config(text=f" {mode_word}{pace_arrow}")
         else:
             self._ratio = (tokens / share_denominator) if share_denominator > 0 else 0.0
             self._ratio = max(0.0, min(1.0, self._ratio))
@@ -590,6 +926,9 @@ class WindowBarRow(tk.Frame):
             self._flash_color = None
             self._warn_color = None
             self.val_lbl.config(text=tok_str, fg=self._palette.text_secondary, font=("Consolas", 8))
+            self.lim_title_lbl.config(text=self.label_long)
+            self.lim_pct_lbl.config(text=tok_str, fg=self._palette.text_primary)
+            self.lim_mode_lbl.config(text=" used")
 
         self._redraw()
 
@@ -608,6 +947,9 @@ class AgentCard(tk.Frame):
         logo_kind: str = "",
         agent_key: str = "",
         on_interact: Any = None,
+        bar_mode: str = "left",
+        dashboard_style: str = "limits",
+        on_toggle_bar_mode: Any = None,
     ) -> None:
         super().__init__(
             master,
@@ -629,6 +971,7 @@ class AgentCard(tk.Frame):
         self._pulse_job: str | None = None
         self._last_model_usage: dict[str, int] = {}
         self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
+        self._is_refreshed: bool = False
 
         # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
         self.top_row = tk.Frame(self, bg=palette.bg_card)
@@ -661,6 +1004,20 @@ class AgentCard(tk.Frame):
         if tier:
             self.tier_lbl.pack(side="left", padx=(5, 0))
 
+        self.refreshed_badge = tk.Label(
+            self.top_row,
+            text="✦ Refreshed",
+            bg="#14532D",
+            fg="#86EFAC",
+            font=("Segoe UI Semibold", 7),
+            padx=5,
+            pady=1,
+        )
+        attach_tooltip(
+            self.refreshed_badge,
+            "5-hour token quota recently refreshed to 100% — fresh window ready!",
+        )
+
         self.activity_lbl = tk.Label(
             self.top_row,
             text="",
@@ -680,10 +1037,28 @@ class AgentCard(tk.Frame):
         self.total_lbl.pack(side="right")
 
         # Row 2 & 3: Separate 5h and Weekly (7d) bars
-        self.bar_5h = WindowBarRow(self, "5h", accent, palette)
+        self.bar_5h = WindowBarRow(
+            self,
+            "5h",
+            accent,
+            palette,
+            window_secs=18000.0,
+            bar_mode=bar_mode,
+            dashboard_style=dashboard_style,
+            on_toggle_bar_mode=on_toggle_bar_mode,
+        )
         self.bar_5h.pack(fill="x", pady=(2, 1))
 
-        self.bar_7d = WindowBarRow(self, "Wk", accent, palette)
+        self.bar_7d = WindowBarRow(
+            self,
+            "Wk",
+            accent,
+            palette,
+            window_secs=604800.0,
+            bar_mode=bar_mode,
+            dashboard_style=dashboard_style,
+            on_toggle_bar_mode=on_toggle_bar_mode,
+        )
         self.bar_7d.pack(fill="x", pady=(1, 2))
 
         # Row 4: Per-model subscription breakdown chips
@@ -821,6 +1196,10 @@ class AgentCard(tk.Frame):
             self._pulse_level = 0.0
         self._refresh_surface()
 
+    def set_display_options(self, bar_mode: str, dashboard_style: str) -> None:
+        self.bar_5h.set_display_options(bar_mode, dashboard_style)
+        self.bar_7d.set_display_options(bar_mode, dashboard_style)
+
     def set_models_visible(self, visible: bool) -> None:
         if visible:
             if not self.models_frame.winfo_ismapped():
@@ -906,7 +1285,9 @@ class AgentCard(tk.Frame):
         summary: AgentSummary,
         total_5h_all: int,
         total_7d_all: int,
+        is_refreshed: bool = False,
     ) -> None:
+        self._is_refreshed = is_refreshed
         self.name_lbl.config(text=summary.display_name)
         if summary.tier:
             self.tier_lbl.config(text=summary.tier)
@@ -915,6 +1296,15 @@ class AgentCard(tk.Frame):
         else:
             if self.tier_lbl.winfo_ismapped():
                 self.tier_lbl.pack_forget()
+
+        if is_refreshed:
+            if not self.refreshed_badge.winfo_ismapped():
+                anchor = self.tier_lbl if self.tier_lbl.winfo_ismapped() else self.name_lbl
+                self.refreshed_badge.pack(side="left", padx=(5, 0), after=anchor)
+        else:
+            if self.refreshed_badge.winfo_ismapped():
+                self.refreshed_badge.pack_forget()
+
         self.total_lbl.config(text=format_tokens(summary.total_tokens))
         self.activity_lbl.config(text=format_relative_time(summary.last_activity))
 
@@ -923,12 +1313,14 @@ class AgentCard(tk.Frame):
             share_denominator=total_5h_all,
             avail_pct=summary.avail_5h_pct,
             is_live=summary.limit_5h_is_live,
+            resets_at=summary.limit_5h_resets_at,
         )
         self.bar_7d.update_bar(
             tokens=summary.window_7d_tokens,
             share_denominator=total_7d_all,
             avail_pct=summary.avail_7d_pct,
             is_live=summary.limit_7d_is_live,
+            resets_at=summary.limit_7d_resets_at,
         )
         self._render_model_chips(summary.model_usage)
 
@@ -967,6 +1359,15 @@ class TokenMeterApp:
         self.compact: bool = bool(self.cfg["compact"])
         self.show_models: bool = bool(self.cfg["show_models"])
         self.show_charts: bool = bool(self.cfg.get("show_charts", True))
+        self.bar_mode: str = str(self.cfg.get("bar_mode") or "left")
+        if self.bar_mode not in ("left", "used"):
+            self.bar_mode = "left"
+        self.dashboard_style: str = str(self.cfg.get("dashboard_style") or "limits")
+        if self.dashboard_style not in ("classic", "limits"):
+            self.dashboard_style = "limits"
+        self._prev_5h_state: dict[str, tuple[float | None, float | None]] = {}
+        self._refreshed_at: dict[str, float] = {}
+        self._refreshed_agents: set[str] = set()
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
         self.check_updates_enabled: bool = bool(self.cfg.get("check_updates", False))
         self._cli_sync_running: bool = False
@@ -1040,7 +1441,7 @@ class TokenMeterApp:
         self._apply_theme(self.palette)
         self._apply_mode()
         self._position_window()
-        apply_window_rounding(self.root, small=False)
+        apply_window_rounding(self.root, small=False, border_hex=self.palette.border)
 
         self.root.bind("<Button-3>", self._show_context_menu)
         if sys.platform == "darwin":
@@ -1163,7 +1564,7 @@ class TokenMeterApp:
         elif load >= 0.75:
             arc_col = COLORBLIND_WARN_AMBER if p.colorblind else WARN_AMBER
         else:
-            arc_col = p.accent
+            arc_col = p.accent_fg
 
         sweep = max(4.0, load * 180.0)
         start_deg = 180.0 - sweep
@@ -1201,7 +1602,7 @@ class TokenMeterApp:
         iy = cy + self._eye_dy * min(1.5, ry * 0.45)
         ir = min(2.4, ry * 0.85)
         pr = min(1.2, ir * 0.55)
-        c.create_oval(ix - ir, iy - ir, ix + ir, iy + ir, fill=p.accent, outline="")
+        c.create_oval(ix - ir, iy - ir, ix + ir, iy + ir, fill=p.accent_fg, outline="")
         c.create_oval(ix - pr, iy - pr, ix + pr, iy + pr, fill="#0B1018", outline="")
         # Specular glint
         if ry > 2.2:
@@ -1275,6 +1676,16 @@ class TokenMeterApp:
                 self._redraw_compact_bar(cp, self.palette)
         if self._banner_level == "critical":
             self.status_banner_lbl.config(fg=flash_col)
+
+        # Gentle emerald shimmer for recently refreshed 5h quota badges
+        if self._refreshed_agents:
+            ref_t = 0.5 + 0.5 * math.sin(self._eye_tick_count * 0.20)
+            ref_bg = blend_hex("#14532D", "#166534", ref_t)
+            ref_fg = blend_hex("#86EFAC", "#ECFDF5", ref_t)
+            for agent_k in self._refreshed_agents:
+                card = self.cards.get(agent_k)
+                if card and card.refreshed_badge.winfo_ismapped():
+                    card.refreshed_badge.config(bg=ref_bg, fg=ref_fg)
 
         # Gentle pulsing visual cue for opt-in new release notifications (header + footer)
         if self._available_update_tag:
@@ -1431,7 +1842,7 @@ class TokenMeterApp:
             self.ctrl_frame,
             text="MOD",
             bg=self.palette.bg_root,
-            fg=self.palette.accent if self.show_models else self.palette.text_muted,
+            fg=self.palette.accent_fg if self.show_models else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
             padx=2,
             pady=1,
@@ -1445,7 +1856,7 @@ class TokenMeterApp:
             self.ctrl_frame,
             text="VIZ",
             bg=self.palette.bg_root,
-            fg=self.palette.accent if self.show_charts else self.palette.text_muted,
+            fg=self.palette.accent_fg if self.show_charts else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
             padx=2,
             pady=1,
@@ -1469,7 +1880,7 @@ class TokenMeterApp:
             self.ctrl_frame,
             text="PIN",
             bg=self.palette.bg_root,
-            fg=self.palette.accent if self.always_on_top else self.palette.text_muted,
+            fg=self.palette.accent_fg if self.always_on_top else self.palette.text_muted,
             font=("Segoe UI Semibold", 7),
             padx=2,
             pady=1,
@@ -1595,7 +2006,7 @@ class TokenMeterApp:
             self.status_banner_row,
             text="> Let's build",
             bg=self.palette.bg_card,
-            fg=self.palette.accent,
+            fg=self.palette.accent_fg,
             font=("Consolas", 9, "bold"),
             anchor="w",
         )
@@ -1700,6 +2111,8 @@ class TokenMeterApp:
         self.menu.add_command(label="Set Token Budgets…", command=self._open_budgets_dialog)
         self.menu.add_command(label="Toggle Model Breakdown", command=self._toggle_models)
         self.menu.add_command(label="Toggle Daily Chart & Heatmap", command=self._toggle_charts)
+        self.menu.add_command(label="Switch Bar Mode (% Left / % Used)", command=self._toggle_bar_mode)
+        self.menu.add_command(label="Switch Dashboard Look (Limits / Classic)", command=self._toggle_dashboard_style)
         self.menu.add_command(label="Toggle Compact Mode", command=self._toggle_compact)
         self.menu.add_command(label="Toggle Always on Top", command=self._toggle_pin)
         self.menu.add_command(label="Cycle Opacity", command=self._cycle_opacity)
@@ -1718,6 +2131,7 @@ class TokenMeterApp:
     def _on_card_interact(self, accent_color: str) -> None:
         if self.palette.interactive:
             self.root.configure(bg=accent_color)
+            self._draw_corner_borders(override_color=accent_color)
             self._draw_top_strip(override_color=accent_color)
 
     def _on_scroll_inner_configure(self, _event: tk.Event[Any] | None = None) -> None:
@@ -1744,19 +2158,16 @@ class TokenMeterApp:
         self._scroll_vertical(delta * 2, event)
 
     def _build_edge_resizers(self) -> None:
-        """Creates thin resize handles on all 4 sides and all 4 corners."""
+        """Creates sleek side resize handles (1-2px) and reinforced curved corner border handles (3px arcs)."""
         self._edge_handles: list[tk.Frame] = []
-        edge_specs = [
-            ("n", platform_cursor("n"), {"relx": 0.0, "rely": 0.0, "relwidth": 1.0, "height": 4}),
-            ("s", platform_cursor("s"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "relwidth": 1.0, "height": 4}),
-            ("w", platform_cursor("w"), {"relx": 0.0, "rely": 0.0, "relheight": 1.0, "width": 4}),
-            ("e", platform_cursor("e"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "relheight": 1.0, "width": 4}),
-            ("nw", platform_cursor("nw"), {"relx": 0.0, "rely": 0.0, "width": 9, "height": 9}),
-            ("ne", platform_cursor("ne"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "width": 9, "height": 9}),
-            ("sw", platform_cursor("sw"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "width": 9, "height": 9}),
-            ("se", platform_cursor("se"), {"relx": 1.0, "rely": 1.0, "anchor": "se", "width": 9, "height": 9}),
+        self._corner_canvases: list[tuple[str, tk.Canvas]] = []
+        side_specs = [
+            ("n", platform_cursor("n"), {"relx": 0.0, "rely": 0.0, "relwidth": 1.0, "height": 2}),
+            ("s", platform_cursor("s"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "relwidth": 1.0, "height": 2}),
+            ("w", platform_cursor("w"), {"relx": 0.0, "rely": 0.0, "relheight": 1.0, "width": 2}),
+            ("e", platform_cursor("e"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "relheight": 1.0, "width": 2}),
         ]
-        for direction, cursor, place_kw in edge_specs:
+        for direction, cursor, place_kw in side_specs:
             h = tk.Frame(self.root, bg=self.palette.border, cursor=cursor)
             h.place(**place_kw)
             h.bind("<Button-1>", lambda e, d=direction: self._start_edge_resize(e, d))
@@ -1765,13 +2176,53 @@ class TokenMeterApp:
             h.bind("<Double-Button-1>", self._reset_size)
             self._edge_handles.append(h)
 
+        corner_specs = [
+            ("nw", platform_cursor("nw"), {"relx": 0.0, "rely": 0.0, "width": 12, "height": 12}),
+            ("ne", platform_cursor("ne"), {"relx": 1.0, "rely": 0.0, "anchor": "ne", "width": 12, "height": 12}),
+            ("sw", platform_cursor("sw"), {"relx": 0.0, "rely": 1.0, "anchor": "sw", "width": 12, "height": 12}),
+            ("se", platform_cursor("se"), {"relx": 1.0, "rely": 1.0, "anchor": "se", "width": 12, "height": 12}),
+        ]
+        for direction, cursor, place_kw in corner_specs:
+            c = tk.Canvas(
+                self.root,
+                width=12,
+                height=12,
+                bg=self.palette.bg_root,
+                highlightthickness=0,
+                bd=0,
+                cursor=cursor,
+            )
+            c.place(**place_kw)
+            c.bind("<Button-1>", lambda e, d=direction: self._start_edge_resize(e, d))
+            c.bind("<B1-Motion>", self._on_edge_resize)
+            c.bind("<ButtonRelease-1>", self._end_edge_resize)
+            c.bind("<Double-Button-1>", self._reset_size)
+            self._corner_canvases.append((direction, c))
+        self._draw_corner_borders()
+
+    def _draw_corner_borders(self, override_color: str | None = None) -> None:
+        """Draws reinforced 3px rounded corner arcs (thicker than the 1-2px side borders)."""
+        col = override_color or self.palette.border
+        bg = self.palette.bg_root
+        for direction, c in self._corner_canvases:
+            c.config(bg=bg)
+            c.delete("all")
+            if direction == "nw":
+                c.create_arc(1, 1, 20, 20, start=90, extent=90, style="arc", outline=col, width=3.2)
+            elif direction == "ne":
+                c.create_arc(-8, 1, 11, 20, start=0, extent=90, style="arc", outline=col, width=3.2)
+            elif direction == "sw":
+                c.create_arc(1, -8, 20, 11, start=180, extent=90, style="arc", outline=col, width=3.2)
+            elif direction == "se":
+                c.create_arc(-8, -8, 11, 11, start=270, extent=90, style="arc", outline=col, width=3.2)
+
     def _draw_resize_grip(self) -> None:
         p = self.palette
         self.resize_grip.config(bg=p.bg_root)
         self.resize_grip.delete("all")
         self.resize_grip.create_line(3, 11, 11, 3, fill=p.text_dim, width=1)
         self.resize_grip.create_line(7, 11, 11, 7, fill=p.text_muted, width=1)
-        self.resize_grip.create_line(10, 11, 11, 10, fill=p.accent, width=1)
+        self.resize_grip.create_line(10, 11, 11, 10, fill=p.accent_fg, width=1)
 
     def _start_edge_resize(self, event: tk.Event[Any], direction: str) -> None:
         self._resize_dir = direction
@@ -1853,15 +2304,15 @@ class TokenMeterApp:
 
         self.models_btn.config(
             bg=palette.bg_root,
-            fg=palette.accent if self.show_models else palette.text_muted,
+            fg=palette.accent_fg if self.show_models else palette.text_muted,
         )
         self.viz_btn.config(
             bg=palette.bg_root,
-            fg=palette.accent if self.show_charts else palette.text_muted,
+            fg=palette.accent_fg if self.show_charts else palette.text_muted,
         )
         self.pin_btn.config(
             bg=palette.bg_root,
-            fg=palette.accent if self.always_on_top else palette.text_muted,
+            fg=palette.accent_fg if self.always_on_top else palette.text_muted,
         )
 
         self.compact_frame.config(bg=palette.bg_root)
@@ -1888,6 +2339,8 @@ class TokenMeterApp:
         self.empty_lbl.config(bg=palette.bg_card, fg=palette.text_muted)
         for h in self._edge_handles:
             h.config(bg=palette.border)
+        self._draw_corner_borders()
+        apply_window_rounding(self.root, small=False, border_hex=palette.border)
         self.tf_row.config(bg=palette.bg_root)
         for key, btn in self.tf_buttons.items():
             active = key == self.timeframe
@@ -1957,9 +2410,12 @@ class TokenMeterApp:
         """Lightweight flicker-free accent update for Animated & Day-to-Night ticks (no chart/heatmap rebuild)."""
         self.palette = palette
         self.root.configure(bg=palette.border)
-        self.models_btn.config(fg=palette.accent if self.show_models else palette.text_muted)
-        self.viz_btn.config(fg=palette.accent if self.show_charts else palette.text_muted)
-        self.pin_btn.config(fg=palette.accent if self.always_on_top else palette.text_muted)
+        for h in self._edge_handles:
+            h.config(bg=palette.border)
+        self._draw_corner_borders()
+        self.models_btn.config(fg=palette.accent_fg if self.show_models else palette.text_muted)
+        self.viz_btn.config(fg=palette.accent_fg if self.show_charts else palette.text_muted)
+        self.pin_btn.config(fg=palette.accent_fg if self.always_on_top else palette.text_muted)
         self._draw_top_strip()
         self._draw_gauge_icon()
         for card in self.cards.values():
@@ -2014,7 +2470,7 @@ class TokenMeterApp:
         if y + dh > wb - 4:
             y = max(wt + 4, anchor_widget.winfo_rooty() - dh - 6)
         win.geometry(f"+{x}+{y}")
-        apply_window_rounding(win, small=True)
+        apply_window_rounding(win, small=True, border_hex=self.palette.border)
 
     def _open_theme_dialog(self) -> None:
         if self._theme_win is not None and self._theme_win.winfo_exists():
@@ -2088,7 +2544,7 @@ class TokenMeterApp:
                         sw_row,
                         text=name,
                         bg=hex_c,
-                        fg="#0B1018",
+                        fg=pick_readable_fg(hex_c),
                         font=("Segoe UI Semibold", 8),
                         relief="flat",
                         padx=6,
@@ -2286,7 +2742,7 @@ class TokenMeterApp:
                         sw_row,
                         text=name,
                         bg=hex_c,
-                        fg="#0B1018",
+                        fg=pick_readable_fg(hex_c),
                         font=("Segoe UI Semibold", 8),
                         relief="flat",
                         padx=6,
@@ -2470,7 +2926,7 @@ class TokenMeterApp:
         self.cfg["show_models"] = self.show_models
         save_config(self.cfg)
         self.models_btn.config(
-            fg=self.palette.accent if self.show_models else self.palette.text_muted
+            fg=self.palette.accent_fg if self.show_models else self.palette.text_muted
         )
         if not self.compact:
             self._custom_height = None
@@ -2484,7 +2940,7 @@ class TokenMeterApp:
         self.cfg["show_charts"] = self.show_charts
         save_config(self.cfg)
         self.viz_btn.config(
-            fg=self.palette.accent if self.show_charts else self.palette.text_muted
+            fg=self.palette.accent_fg if self.show_charts else self.palette.text_muted
         )
         if not self.compact:
             self._custom_height = None
@@ -2496,6 +2952,34 @@ class TokenMeterApp:
                     self.charts_container.pack_forget()
             self.scroll_canvas.yview_moveto(0.0)
             self._fit_window()
+
+    def _set_bar_mode(self, mode: str) -> None:
+        if mode not in ("left", "used") or mode == self.bar_mode:
+            return
+        self.bar_mode = mode
+        self.cfg["bar_mode"] = mode
+        save_config(self.cfg)
+        for card in self.cards.values():
+            card.set_display_options(self.bar_mode, self.dashboard_style)
+        if self._summaries:
+            self._on_data_ready(self.timeframe, self._summaries)
+
+    def _toggle_bar_mode(self) -> None:
+        self._set_bar_mode("used" if self.bar_mode == "left" else "left")
+
+    def _set_dashboard_style(self, style: str) -> None:
+        if style not in ("classic", "limits") or style == self.dashboard_style:
+            return
+        self.dashboard_style = style
+        self.cfg["dashboard_style"] = style
+        save_config(self.cfg)
+        self._custom_height = None
+        for card in self.cards.values():
+            card.set_display_options(self.bar_mode, self.dashboard_style)
+        self._fit_window()
+
+    def _toggle_dashboard_style(self) -> None:
+        self._set_dashboard_style("classic" if self.dashboard_style == "limits" else "limits")
 
     def _open_budgets_dialog(self) -> None:
         if self._budgets_win is not None and self._budgets_win.winfo_exists():
@@ -2566,11 +3050,11 @@ class TokenMeterApp:
             e7.insert(0, str(round(int(cur.get("7d_tokens") or 0) / 1_000_000, 1)))
             e7.grid(row=row_idx, column=2, padx=4, pady=4)
             p5 = tk.Entry(
-                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent, insertbackground=self.palette.text_primary, relief="flat"
+                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent_fg, insertbackground=self.palette.text_primary, relief="flat"
             )
             p5.grid(row=row_idx, column=3, padx=4, pady=4)
             p7 = tk.Entry(
-                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent, insertbackground=self.palette.text_primary, relief="flat"
+                body, width=6, bg=self.palette.bg_card, fg=self.palette.accent_fg, insertbackground=self.palette.text_primary, relief="flat"
             )
             p7.grid(row=row_idx, column=4, padx=(4, 12), pady=4)
             entries[key] = (e5, e7, p5, p7)
@@ -2705,7 +3189,7 @@ class TokenMeterApp:
         ).pack(side="right")
 
         upd_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
-        upd_row.grid(row=7, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
+        upd_row.grid(row=7, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
         upd_var = tk.BooleanVar(value=self.check_updates_enabled)
 
         def _toggle_upd() -> None:
@@ -2741,6 +3225,75 @@ class TokenMeterApp:
             cursor="hand2",
         ).pack(side="right")
 
+        # Display view choices: Bar Mode (% Left vs % Used) & Dashboard Look (Limits vs Classic)
+        disp_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
+        disp_row.grid(row=8, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
+
+        bar_sub = tk.Frame(disp_row, bg=self.palette.bg_card)
+        bar_sub.pack(fill="x", pady=(0, 4))
+        tk.Label(
+            bar_sub,
+            text="Bar Display:",
+            bg=self.palette.bg_card,
+            fg=self.palette.text_secondary,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+
+        bar_btns: dict[str, tk.Button] = {}
+        style_btns: dict[str, tk.Button] = {}
+
+        def _sync_disp_btns() -> None:
+            for mk, mb in bar_btns.items():
+                act = self.bar_mode == mk
+                mb.config(
+                    bg=self.palette.bg_pill_active if act else self.palette.bg_pill,
+                    fg=self.palette.text_primary if act else self.palette.text_secondary,
+                )
+            for sk, sb in style_btns.items():
+                act = self.dashboard_style == sk
+                sb.config(
+                    bg=self.palette.bg_pill_active if act else self.palette.bg_pill,
+                    fg=self.palette.text_primary if act else self.palette.text_secondary,
+                )
+
+        for mk, mlbl in (("used", "% Used"), ("left", "% Left")):
+            b = tk.Button(
+                bar_sub,
+                text=mlbl,
+                relief="flat",
+                font=("Segoe UI Semibold", 8),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+                command=lambda m=mk: (self._set_bar_mode(m), _sync_disp_btns()),
+            )
+            b.pack(side="right", padx=(4, 0))
+            bar_btns[mk] = b
+
+        style_sub = tk.Frame(disp_row, bg=self.palette.bg_card)
+        style_sub.pack(fill="x")
+        tk.Label(
+            style_sub,
+            text="Dashboard Look:",
+            bg=self.palette.bg_card,
+            fg=self.palette.text_secondary,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+        for sk, slbl in (("classic", "Classic"), ("limits", "Limits")):
+            b = tk.Button(
+                style_sub,
+                text=slbl,
+                relief="flat",
+                font=("Segoe UI Semibold", 8),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+                command=lambda s=sk: (self._set_dashboard_style(s), _sync_disp_btns()),
+            )
+            b.pack(side="right", padx=(4, 0))
+            style_btns[sk] = b
+        _sync_disp_btns()
+
         self._anchor_dropdown(win, self.cap_btn)
         win.bind("<Escape>", lambda _e: self._close_dropdowns())
         win.bind(
@@ -2766,7 +3319,7 @@ class TokenMeterApp:
         save_config(self.cfg)
         self.root.attributes("-topmost", self.always_on_top)
         self.pin_btn.config(
-            fg=self.palette.accent if self.always_on_top else self.palette.text_muted
+            fg=self.palette.accent_fg if self.always_on_top else self.palette.text_muted
         )
 
     def _cycle_opacity(self) -> None:
@@ -2942,7 +3495,7 @@ class TokenMeterApp:
             tearoff=0,
             bg="#171C26",
             fg="#F1F5F9",
-            selectcolor=self.palette.accent,
+            selectcolor=self.palette.accent_fg,
             activebackground="#2C364A",
             activeforeground="#F1F5F9",
             bd=0,
@@ -2997,10 +3550,11 @@ class TokenMeterApp:
         if ratio > 0.0:
             fw = max(2, int(w * max(0.0, min(1.0, ratio))))
             bar.create_rectangle(0, 0, fw, h, fill=cp.get("bar_color") or palette.accent, outline="")
-        # Unlabeled 20% and 50% vertical reference ticks
+        # Unlabeled 20%/50% (left) or 50%/80% (used) vertical reference ticks
         if w >= 20:
             tick_col = blend_hex(palette.bg_bar_track, "#FFFFFF", 0.45)
-            for frac in (0.20, 0.50):
+            ticks = (0.20, 0.50) if self.bar_mode == "left" else (0.50, 0.80)
+            for frac in ticks:
                 tx = max(1, min(w - 2, int(round(w * frac))))
                 bar.create_line(tx, 0, tx, h, fill=tick_col, width=1)
 
@@ -3017,6 +3571,9 @@ class TokenMeterApp:
                     logo_kind=s.logo_kind,
                     agent_key=s.agent,
                     on_interact=self._on_card_interact,
+                    bar_mode=self.bar_mode,
+                    dashboard_style=self.dashboard_style,
+                    on_toggle_bar_mode=self._toggle_bar_mode,
                 )
                 card.set_models_visible(self.show_models)
                 self.cards[s.agent] = card
@@ -3122,19 +3679,25 @@ class TokenMeterApp:
             text=f"Total ({TIMEFRAME_LABELS[self.timeframe]}): {format_tokens(grand_total)}"
         )
 
-        # Update coding-font quota status banner from visible providers' 5h available %
+        # Update coding-font quota status banner from visible providers' 5h available % & refreshed status
         provider_avails = [
             (s.display_name, float(s.avail_5h_pct))
             for s in visible_summaries
             if s.avail_5h_pct is not None
         ]
-        msg, level = compute_quota_status_message(provider_avails)
+        recently_refreshed = [
+            s.display_name
+            for s in visible_summaries
+            if s.agent in self._refreshed_agents
+        ]
+        msg, level = compute_quota_status_message(provider_avails, recently_refreshed)
         self._banner_level = level
         warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
         warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
         lvl_colors = {
+            "refreshed": "#4ADE80" if not self.palette.colorblind else "#009E73",
             "high": LIVE_DOT_ON if not self.palette.colorblind else "#009E73",
-            "good": self.palette.accent,
+            "good": self.palette.accent_fg,
             "mid": self.palette.text_primary,
             "low": warn_amber,
             "critical": warn_red,
@@ -3156,34 +3719,55 @@ class TokenMeterApp:
 
         warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
         warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
+        now_ts = time.time()
+        refreshed_now: set[str] = set()
 
         for s in summaries:
+            prev_avail, prev_reset = self._prev_5h_state.get(s.agent, (None, None))
+            is_ref, new_ref_ts = is_recently_refreshed_5h(
+                avail_5h_pct=s.avail_5h_pct,
+                resets_5h_at=s.limit_5h_resets_at,
+                now_ts=now_ts,
+                prev_avail=prev_avail,
+                prev_reset=prev_reset,
+                last_refreshed_at=self._refreshed_at.get(s.agent),
+            )
+            if new_ref_ts is not None:
+                self._refreshed_at[s.agent] = new_ref_ts
+            else:
+                self._refreshed_at.pop(s.agent, None)
+            if is_ref:
+                refreshed_now.add(s.agent)
+            self._prev_5h_state[s.agent] = (s.avail_5h_pct, s.limit_5h_resets_at)
+
             card = self.cards.get(s.agent)
             if card:
-                card.update_data(s, total_5h_all, total_7d_all)
+                card.update_data(s, total_5h_all, total_7d_all, is_refreshed=is_ref)
             cp = self.compact_pills.get(s.agent)
             if cp:
                 pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
                 if s.avail_5h_pct is not None:
                     avail = max(0.0, min(100.0, float(s.avail_5h_pct)))
+                    disp_pct = avail if self.bar_mode == "left" else max(0.0, min(100.0, 100.0 - avail))
                     prefix = "" if s.limit_5h_is_live else "~"
+                    ref_cue = "✦ " if is_ref else ""
                     if avail < 20.0:
                         txt_col = warn_red
                         bar_col = warn_red
-                        pct_txt = f"! {prefix}{avail:.0f}%"
+                        pct_txt = f"! {prefix}{disp_pct:.0f}%"
                         cp["is_critical"] = True
                     elif avail <= 25.0:
                         txt_col = warn_amber
                         bar_col = warn_amber
-                        pct_txt = f"{prefix}{avail:.0f}%"
+                        pct_txt = f"{prefix}{disp_pct:.0f}%"
                         cp["is_critical"] = False
                     else:
-                        txt_col = self.palette.text_primary
+                        txt_col = "#4ADE80" if is_ref else self.palette.text_primary
                         bar_col = pcol
-                        pct_txt = f"{prefix}{avail:.0f}%"
+                        pct_txt = f"{ref_cue}{prefix}{disp_pct:.0f}%"
                         cp["is_critical"] = False
                     cp["pct_lbl"].config(text=pct_txt, fg=txt_col)
-                    cp["ratio"] = avail / 100.0
+                    cp["ratio"] = disp_pct / 100.0
                     cp["bar_color"] = bar_col
                 else:
                     cp["pct_lbl"].config(text="5h", fg=self.palette.text_muted)
@@ -3195,6 +3779,7 @@ class TokenMeterApp:
                 cp["eta_lbl"].config(text=f"↺{eta}" if eta else "")
                 self._redraw_compact_bar(cp, self.palette)
 
+        self._refreshed_agents = refreshed_now
         self._sync_provider_visibility()
         self.status_lbl.config(text=f"Updated {datetime.now().strftime('%H:%M:%S')}")
 
