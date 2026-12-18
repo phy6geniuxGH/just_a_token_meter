@@ -260,6 +260,68 @@ class TestQuotaSyncRegression(unittest.TestCase):
         self.assertEqual(themes.pick_readable_fg("#000000"), "#F8FAFC")
         self.assertEqual(themes.pick_readable_fg("#FFFFFF"), "#0B1018")
 
+    def test_burn_eta_best_provider_weekly_guardrail_and_eye_mood(self) -> None:
+        now = 1_800_000_000.0
+        # Burn rate: 80% -> 60% over 20 minutes = 1%/min -> 60m to 0%
+        eta = token_meter.compute_burn_eta_minutes(
+            [(now - 1200.0, 80.0), (now, 60.0)],
+            now,
+        )
+        self.assertIsNotNone(eta)
+        self.assertAlmostEqual(eta or 0.0, 60.0, places=1)
+        self.assertEqual(token_meter.format_eta_mins(42.0), "~42m")
+        self.assertEqual(token_meter.format_eta_mins(75.0), "~1h15m")
+
+        # Best provider selection among visible providers
+        s_claude = collectors.AgentSummary(
+            agent="claude",
+            display_name="Claude",
+            accent_color="#E07A5F",
+            avail_5h_pct=45.0,
+            avail_7d_pct=70.0,
+            window_7d_tokens=210_000_000,
+            daily_tokens={"2026-12-19": 180_000_000},
+            last_activity=now - 60.0,
+        )
+        s_codex = collectors.AgentSummary(
+            agent="codex",
+            display_name="OpenAI",
+            accent_color="#10A37F",
+            avail_5h_pct=92.0,
+            avail_7d_pct=85.0,
+            window_7d_tokens=50_000_000,
+            daily_tokens={"2026-12-19": 10_000_000},
+            last_activity=now - 300.0,
+        )
+        self.assertEqual(token_meter.select_best_provider([s_claude, s_codex]), "codex")
+        self.assertIsNone(token_meter.select_best_provider([s_claude]))
+
+        # Weekly budget pace guardrail (>20% of weekly cap burned in a single day)
+        # s_claude: 70% left => 30% used = 210M => implied 7d cap = 700M; today 180M = 25.7% > 20%
+        guard_claude = token_meter.compute_weekly_pace_guardrail(s_claude, "2026-12-19")
+        self.assertIsNotNone(guard_claude)
+        self.assertGreater(guard_claude or 0.0, 25.0)
+        # s_codex: 85% left => 15% used = 50M => implied 7d cap = 333M; today 10M = 3% <= 20% -> None
+        self.assertIsNone(token_meter.compute_weekly_pace_guardrail(s_codex, "2026-12-19"))
+
+        # Micro-mascot eye mood transitions
+        self.assertEqual(
+            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now),
+            "normal",
+        )
+        self.assertEqual(
+            token_meter.compute_mascot_eye_mood([s_claude, s_codex], {"codex"}, now),
+            "refreshed",
+        )
+        self.assertEqual(
+            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now, fast_burn=True),
+            "alert",
+        )
+        self.assertEqual(
+            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now + 3600.0),
+            "sleepy",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

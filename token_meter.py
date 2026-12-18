@@ -80,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.10.0"
+APP_VERSION = "0.1.11.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -234,6 +234,8 @@ def load_config() -> dict[str, Any]:
         "show_charts": True,
         "bar_mode": "left",
         "dashboard_style": "limits",
+        "notify_on_refresh": False,
+        "edge_peek": False,
         "opacity_idx": 0,
         "refresh_ms": 3000,
         "custom_limits": {
@@ -519,6 +521,89 @@ def is_recently_refreshed_5h(
     return (False, None)
 
 
+def format_eta_mins(mins: float) -> str:
+    m = max(1, int(round(mins)))
+    if m >= 60:
+        return f"~{m // 60}h{m % 60:02d}m"
+    return f"~{m}m"
+
+
+def compute_burn_eta_minutes(
+    samples: list[tuple[float, float]], now_ts: float
+) -> float | None:
+    """Computes minutes until 0% 5h quota from the last 15-30m of (ts, avail_pct) samples."""
+    recent = [(t, p) for (t, p) in samples if (now_ts - t) <= 1800.0]
+    if len(recent) < 2:
+        return None
+    t0, p0 = recent[0]
+    t1, p1 = recent[-1]
+    dt_min = (t1 - t0) / 60.0
+    if dt_min < 1.0:
+        return None
+    drop = p0 - p1
+    if drop <= 0.25 or p1 <= 0.0:
+        return None
+    rate_per_min = drop / dt_min
+    if rate_per_min <= 0.02:
+        return None
+    eta = p1 / rate_per_min
+    if eta > 600.0:
+        return None
+    return max(1.0, eta)
+
+
+def select_best_provider(summaries: list[AgentSummary]) -> str | None:
+    """Returns the agent key with the highest available 5h headroom among >= 2 visible providers."""
+    candidates = [s for s in summaries if s.avail_5h_pct is not None and s.avail_5h_pct > 0.0]
+    if len(candidates) < 2:
+        return None
+    best = max(
+        candidates,
+        key=lambda s: (
+            round(float(s.avail_5h_pct or 0.0), 1),
+            round(float(s.avail_7d_pct if s.avail_7d_pct is not None else -1.0), 1),
+            -int(s.window_5h_tokens),
+        ),
+    )
+    return best.agent
+
+
+def compute_weekly_pace_guardrail(
+    summary: AgentSummary, today_key: str, custom_7d_cap: int | None = None
+) -> float | None:
+    """Returns today's % of weekly quota if it exceeds 20% (>20%/day guardrail), else None."""
+    today_tok = int(summary.daily_tokens.get(today_key, 0) or 0)
+    if today_tok <= 0:
+        return None
+    cap_7d: float | None = None
+    if summary.avail_7d_pct is not None and summary.avail_7d_pct < 98.0 and summary.window_7d_tokens > 0:
+        used_frac = max(0.02, (100.0 - float(summary.avail_7d_pct)) / 100.0)
+        cap_7d = summary.window_7d_tokens / used_frac
+    elif custom_7d_cap and custom_7d_cap > 0:
+        cap_7d = float(custom_7d_cap)
+    if not cap_7d or cap_7d <= 0:
+        return None
+    pct = (today_tok / cap_7d) * 100.0
+    return pct if pct > 20.0 else None
+
+
+def compute_mascot_eye_mood(
+    summaries: list[AgentSummary],
+    refreshed_agents: set[str],
+    now_ts: float,
+    fast_burn: bool = False,
+) -> str:
+    """Computes micro-mascot eye mood: 'alert', 'refreshed', 'sleepy', or 'normal'."""
+    if any(s.avail_5h_pct is not None and s.avail_5h_pct < 20.0 for s in summaries) or fast_burn:
+        return "alert"
+    if any(s.agent in refreshed_agents for s in summaries):
+        return "refreshed"
+    latest_act = max((s.last_activity for s in summaries if s.last_activity is not None), default=None)
+    if latest_act is None or (now_ts - latest_act) > 1200.0:
+        return "sleepy"
+    return "normal"
+
+
 class WindowBarRow(tk.Frame):
     """Single horizontal limit/usage meter row supporting Classic & modern Limits dashboard styles."""
 
@@ -549,6 +634,8 @@ class WindowBarRow(tk.Frame):
         self._share_denom: int = 0
         self._is_live: bool = False
         self._resets_at: float | None = None
+        self._burn_eta_mins: float | None = None
+        self._weekly_guard_pct: float | None = None
         self._warn_color: str | None = None
         self._is_critical: bool = False
         self._flash_color: str | None = None
@@ -654,6 +741,8 @@ class WindowBarRow(tk.Frame):
         )
         self.lim_canvas.grid(row=0, column=1, sticky="ew", pady=(4, 0))
         self.lim_canvas.bind("<Configure>", self._redraw)
+        self._bar_tip = attach_tooltip(self.lim_canvas, f"{self.label_long} quota meter")
+        self._classic_tip = attach_tooltip(self.canvas, f"{self.label_long} quota meter")
 
         self._apply_style_layout()
 
@@ -860,12 +949,16 @@ class WindowBarRow(tk.Frame):
         avail_pct: float | None,
         is_live: bool,
         resets_at: float | None = None,
+        burn_eta_mins: float | None = None,
+        weekly_guard_pct: float | None = None,
     ) -> None:
         self._tokens = tokens
         self._share_denom = share_denominator
         self._avail_pct = avail_pct
         self._is_live = is_live
         self._resets_at = resets_at
+        self._burn_eta_mins = burn_eta_mins
+        self._weekly_guard_pct = weekly_guard_pct
 
         tok_str = format_tokens(tokens)
         warn_red = COLORBLIND_WARN_RED if self._palette.colorblind else WARN_RED
@@ -916,7 +1009,28 @@ class WindowBarRow(tk.Frame):
                     pace_arrow = " ↗"
                 else:
                     pace_arrow = " →"
-            self.lim_title_lbl.config(text=f"{self.label_long} · {tok_str}")
+
+            # Burn-rate ETA & weekly pace guardrail inline cues + rich hover tooltip
+            tip_parts = [f"{self.label_long}: {display_pct:.0f}% {mode_word} ({tok_str})"]
+            title_extra = tok_str
+            title_fg = self._palette.text_secondary
+            if self._burn_eta_mins is not None:
+                eta_str = format_eta_mins(self._burn_eta_mins)
+                tip_parts.append(f"Burn ETA: {eta_str} to 0%")
+                rem_mins = ((resets_at - time.time()) / 60.0) if resets_at is not None else None
+                will_hit_wall = rem_mins is not None and self._burn_eta_mins < rem_mins
+                if pace_arrow.strip() == "↗" or will_hit_wall:
+                    title_extra = f"⚡{eta_str}→0%"
+                    title_fg = warn_amber
+            if self._weekly_guard_pct is not None and self._weekly_guard_pct > 20.0:
+                tip_parts.append(f"Weekly guardrail: {self._weekly_guard_pct:.0f}% of weekly quota burned today (>20%/d)")
+                title_extra = f"⚠ {self._weekly_guard_pct:.0f}%/d"
+                title_fg = warn_amber
+
+            tip_txt = " · ".join(tip_parts)
+            self._bar_tip.text = tip_txt
+            self._classic_tip.text = tip_txt
+            self.lim_title_lbl.config(text=f"{self.label_long} · {title_extra}", fg=title_fg)
             self.lim_pct_lbl.config(text=f"{alert_prefix}{prefix}{display_pct:.0f}%", fg=disp_col)
             self.lim_mode_lbl.config(text=f" {mode_word}{pace_arrow}")
         else:
@@ -1016,6 +1130,20 @@ class AgentCard(tk.Frame):
         attach_tooltip(
             self.refreshed_badge,
             "5-hour token quota recently refreshed to 100% — fresh window ready!",
+        )
+
+        self.best_badge = tk.Label(
+            self.top_row,
+            text="★",
+            bg=palette.bg_card,
+            fg="#4ADE80",
+            font=("Segoe UI", 9, "bold"),
+            padx=2,
+            pady=0,
+        )
+        attach_tooltip(
+            self.best_badge,
+            "Best provider right now — highest available 5-hour headroom",
         )
 
         self.activity_lbl = tk.Label(
@@ -1177,6 +1305,7 @@ class AgentCard(tk.Frame):
         draw_provider_logo(self.logo_canvas, self.logo_kind, self.accent, bg)
         self.name_lbl.config(bg=bg, fg=p.text_primary)
         self.tier_lbl.config(bg=p.bg_pill, fg=self.accent)
+        self.best_badge.config(bg=bg, fg="#009E73" if p.colorblind else "#4ADE80")
         self.activity_lbl.config(bg=bg, fg=p.text_muted)
         self.total_lbl.config(bg=bg, fg=p.text_primary)
         self.models_frame.config(bg=bg)
@@ -1286,6 +1415,9 @@ class AgentCard(tk.Frame):
         total_5h_all: int,
         total_7d_all: int,
         is_refreshed: bool = False,
+        is_best: bool = False,
+        burn_eta_mins: float | None = None,
+        weekly_guard_pct: float | None = None,
     ) -> None:
         self._is_refreshed = is_refreshed
         self.name_lbl.config(text=summary.display_name)
@@ -1297,10 +1429,18 @@ class AgentCard(tk.Frame):
             if self.tier_lbl.winfo_ismapped():
                 self.tier_lbl.pack_forget()
 
+        anchor = self.tier_lbl if self.tier_lbl.winfo_ismapped() else self.name_lbl
+        if is_best:
+            if not self.best_badge.winfo_ismapped():
+                self.best_badge.pack(side="left", padx=(3, 0), after=anchor)
+            anchor = self.best_badge
+        else:
+            if self.best_badge.winfo_ismapped():
+                self.best_badge.pack_forget()
+
         if is_refreshed:
             if not self.refreshed_badge.winfo_ismapped():
-                anchor = self.tier_lbl if self.tier_lbl.winfo_ismapped() else self.name_lbl
-                self.refreshed_badge.pack(side="left", padx=(5, 0), after=anchor)
+                self.refreshed_badge.pack(side="left", padx=(4, 0), after=anchor)
         else:
             if self.refreshed_badge.winfo_ismapped():
                 self.refreshed_badge.pack_forget()
@@ -1314,6 +1454,7 @@ class AgentCard(tk.Frame):
             avail_pct=summary.avail_5h_pct,
             is_live=summary.limit_5h_is_live,
             resets_at=summary.limit_5h_resets_at,
+            burn_eta_mins=burn_eta_mins,
         )
         self.bar_7d.update_bar(
             tokens=summary.window_7d_tokens,
@@ -1321,6 +1462,7 @@ class AgentCard(tk.Frame):
             avail_pct=summary.avail_7d_pct,
             is_live=summary.limit_7d_is_live,
             resets_at=summary.limit_7d_resets_at,
+            weekly_guard_pct=weekly_guard_pct,
         )
         self._render_model_chips(summary.model_usage)
 
@@ -1347,6 +1489,7 @@ class TokenMeterApp:
         self._eye_blink = 0.0  # 0.0=open, 1.0=closed
         self._eye_blink_dir = 0
         self._eye_tick_count = 0
+        self._eye_mood: str = "normal"
         self._banner_level: str = "high"
         self._theme_win: tk.Toplevel | None = None
         self._budgets_win: tk.Toplevel | None = None
@@ -1368,6 +1511,15 @@ class TokenMeterApp:
         self._prev_5h_state: dict[str, tuple[float | None, float | None]] = {}
         self._refreshed_at: dict[str, float] = {}
         self._refreshed_agents: set[str] = set()
+        self._burn_history: dict[str, list[tuple[float, float]]] = {}
+        self._burn_etas: dict[str, float | None] = {}
+        self._best_provider: str | None = None
+        self.notify_on_refresh: bool = bool(self.cfg.get("notify_on_refresh", False))
+        self.edge_peek: bool = bool(self.cfg.get("edge_peek", False))
+        self._docked_edge: str | None = None
+        self._dock_full_x: int | None = None
+        self._is_peeking_hidden: bool = False
+        self._peek_hide_job: str | None = None
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
         self.check_updates_enabled: bool = bool(self.cfg.get("check_updates", False))
         self._cli_sync_running: bool = False
@@ -1447,6 +1599,8 @@ class TokenMeterApp:
         if sys.platform == "darwin":
             self.root.bind("<Button-2>", self._show_context_menu)
         self.root.bind("<Escape>", lambda _e: self._toggle_compact())
+        self.root.bind("<Enter>", self._on_root_enter, add="+")
+        self.root.bind("<Leave>", self._on_root_leave, add="+")
         self.root.bind_all("<MouseWheel>", self._on_global_mousewheel)
         # Linux X11 scroll wheel events
         self.root.bind_all("<Button-4>", lambda e: self._scroll_vertical(-2, e))
@@ -1488,9 +1642,87 @@ class TokenMeterApp:
         self.root.geometry(f"+{x}+{y}")
 
     def _end_drag(self, _event: tk.Event[Any]) -> None:
-        self.cfg["x"] = self.root.winfo_x()
-        self.cfg["y"] = self.root.winfo_y()
+        x = self.root.winfo_x()
+        y = self.root.winfo_y()
+        w = max(340, self.root.winfo_width() or self.window_width)
+        self._is_peeking_hidden = False
+        self._docked_edge = None
+        if self.edge_peek:
+            wl, wt, wr, wb = get_work_area(self.root, point=(x + w // 2, y + 40))
+            if abs(x - wl) <= 24:
+                x = wl
+                self._docked_edge = "left"
+                self._dock_full_x = x
+                self.root.geometry(f"+{x}+{y}")
+            elif abs((x + w) - wr) <= 24:
+                x = wr - w
+                self._docked_edge = "right"
+                self._dock_full_x = x
+                self.root.geometry(f"+{x}+{y}")
+        self.cfg["x"] = x
+        self.cfg["y"] = y
         save_config(self.cfg)
+
+    def _cancel_peek_timer(self) -> None:
+        if self._peek_hide_job is not None:
+            try:
+                self.root.after_cancel(self._peek_hide_job)
+            except Exception:
+                pass
+            self._peek_hide_job = None
+
+    def _on_root_enter(self, _event: tk.Event[Any]) -> None:
+        self._cancel_peek_timer()
+        if self._is_peeking_hidden:
+            self._dock_show_full()
+
+    def _on_root_leave(self, _event: tk.Event[Any]) -> None:
+        if not self.edge_peek or not self._docked_edge or self._is_peeking_hidden:
+            return
+        if self._theme_win is not None or self._budgets_win is not None or self._resize_dir:
+            return
+        self._cancel_peek_timer()
+        self._peek_hide_job = self.root.after(650, self._dock_hide_peek)
+
+    def _dock_hide_peek(self) -> None:
+        self._peek_hide_job = None
+        if not self.edge_peek or not self._docked_edge or self._is_peeking_hidden:
+            return
+        if self._theme_win is not None or self._budgets_win is not None or self._resize_dir:
+            return
+        try:
+            px, py = self.root.winfo_pointerxy()
+            rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+            rw, rh = self.root.winfo_width(), self.root.winfo_height()
+            if rx <= px <= rx + rw and ry <= py <= ry + rh:
+                return
+            wl, _wt, wr, _wb = get_work_area(self.root, point=(rx + rw // 2, ry + 40))
+            peek_strip = 14
+            self._dock_full_x = rx
+            new_x = (wl - rw + peek_strip) if self._docked_edge == "left" else (wr - peek_strip)
+            self._is_peeking_hidden = True
+            self.root.geometry(f"+{new_x}+{ry}")
+        except Exception:
+            pass
+
+    def _dock_show_full(self) -> None:
+        self._cancel_peek_timer()
+        if not self._is_peeking_hidden:
+            return
+        try:
+            ry = self.root.winfo_y()
+            rw = max(340, self.root.winfo_width() or self.window_width)
+            wl, _wt, wr, _wb = get_work_area(self.root)
+            if self._dock_full_x is not None:
+                nx = self._dock_full_x
+            elif self._docked_edge == "left":
+                nx = wl
+            else:
+                nx = wr - rw
+            self._is_peeking_hidden = False
+            self.root.geometry(f"+{nx}+{ry}")
+        except Exception:
+            self._is_peeking_hidden = False
 
     def _position_window(self) -> None:
         self.root.update_idletasks()
@@ -1581,32 +1813,52 @@ class TokenMeterApp:
         self.gauge_icon.create_oval(7.6, 9.6, 10.4, 12.4, fill=arc_col, outline="")
 
     def _draw_eye_o(self) -> None:
-        """Draws the moving & blinking eye replacing the 'O' in TOKEN METER."""
+        """Draws the micro-mascot eye replacing the 'O' in TOKEN METER with subtle mood states."""
         p = self.palette
         c = self.eye_canvas
         c.config(bg=p.bg_root)
         c.delete("all")
 
         cx, cy = 6.5, 6.5
-        rx, ry = 5.4, max(0.7, 4.4 * (1.0 - self._eye_blink))
+        mood = self._eye_mood
+
+        # Happy squint (^ ^) + emerald sparkle when a provider recently refreshed to 100%
+        if mood == "refreshed" and self._eye_blink < 0.5:
+            col = "#009E73" if p.colorblind else "#4ADE80"
+            c.create_arc(cx - 5.0, cy - 2.0, cx + 5.0, cy + 5.5, start=15, extent=150, style="arc", outline=col, width=1.8)
+            c.create_oval(cx + 3.0, cy - 4.8, cx + 5.2, cy - 2.6, fill="#FEF08A", outline="")
+            return
+
+        # Sleepy relaxed eyelid when idle (>20m since last token activity)
+        if mood == "sleepy":
+            ry = max(0.7, 2.0 * (1.0 - self._eye_blink))
+            if self._eye_blink >= 0.75:
+                c.create_line(cx - 5.0, cy + 0.5, cx + 5.0, cy + 0.5, fill=p.text_muted, width=1.3, capstyle="round")
+                return
+            c.create_oval(cx - 5.0, cy - ry + 0.5, cx + 5.0, cy + ry + 0.5, fill="#CBD5E1", outline=p.text_muted, width=0.8)
+            c.create_oval(cx - 1.4, cy - 0.8, cx + 1.4, cy + 1.8, fill=p.text_muted, outline="")
+            c.create_line(cx - 5.2, cy - 0.8, cx + 5.2, cy - 0.8, fill=p.bg_root, width=2.2)
+            c.create_line(cx - 5.0, cy - 0.2, cx + 5.0, cy - 0.2, fill=p.text_secondary, width=1.1)
+            return
+
+        rx, ry = 5.4, max(0.7, (3.6 if mood == "alert" else 4.4) * (1.0 - self._eye_blink))
 
         if self._eye_blink >= 0.88:
-            # Closed eyelid line
             c.create_line(cx - rx, cy, cx + rx, cy, fill=p.text_secondary, width=1.4, capstyle="round")
             return
 
-        # Sclera (white of the eye)
+        iris_col = (COLORBLIND_WARN_RED if p.colorblind else WARN_RED) if mood == "alert" else p.accent_fg
         c.create_oval(cx - rx, cy - ry, cx + rx, cy + ry, fill="#E2E8F0", outline=p.text_muted, width=0.8)
-        # Moving iris & pupil
         ix = cx + self._eye_dx * 2.1
         iy = cy + self._eye_dy * min(1.5, ry * 0.45)
         ir = min(2.4, ry * 0.85)
         pr = min(1.2, ir * 0.55)
-        c.create_oval(ix - ir, iy - ir, ix + ir, iy + ir, fill=p.accent_fg, outline="")
+        c.create_oval(ix - ir, iy - ir, ix + ir, iy + ir, fill=iris_col, outline="")
         c.create_oval(ix - pr, iy - pr, ix + pr, iy + pr, fill="#0B1018", outline="")
-        # Specular glint
         if ry > 2.2:
             c.create_oval(ix - 1.1, iy - 1.2, ix - 0.1, iy - 0.2, fill="#FFFFFF", outline="")
+        if mood == "alert":
+            c.create_line(cx - 4.8, cy - 4.4, cx + 4.8, cy - 2.8, fill=iris_col, width=1.3, capstyle="round")
 
     def _tick_eye_and_gauge(self) -> None:
         """Lightweight 70ms tick for smooth eye movement/blinking and responsive gauge easing."""
@@ -3271,7 +3523,7 @@ class TokenMeterApp:
             bar_btns[mk] = b
 
         style_sub = tk.Frame(disp_row, bg=self.palette.bg_card)
-        style_sub.pack(fill="x")
+        style_sub.pack(fill="x", pady=(0, 4))
         tk.Label(
             style_sub,
             text="Dashboard Look:",
@@ -3293,6 +3545,53 @@ class TokenMeterApp:
             b.pack(side="right", padx=(4, 0))
             style_btns[sk] = b
         _sync_disp_btns()
+
+        # Opt-in Local Refresh Toast + Quick-Snap Edge Auto-Hide Peek toggles
+        extra_row = tk.Frame(disp_row, bg=self.palette.bg_card)
+        extra_row.pack(fill="x", pady=(2, 0))
+        notif_var = tk.BooleanVar(value=self.notify_on_refresh)
+        peek_var = tk.BooleanVar(value=self.edge_peek)
+
+        def _toggle_notify() -> None:
+            self.notify_on_refresh = bool(notif_var.get())
+            self.cfg["notify_on_refresh"] = self.notify_on_refresh
+            save_config(self.cfg)
+
+        def _toggle_peek() -> None:
+            self.edge_peek = bool(peek_var.get())
+            self.cfg["edge_peek"] = self.edge_peek
+            save_config(self.cfg)
+            if not self.edge_peek:
+                self._dock_show_full()
+                self._docked_edge = None
+
+        tk.Checkbutton(
+            extra_row,
+            text="Notify on 100% Refresh",
+            variable=notif_var,
+            command=_toggle_notify,
+            bg=self.palette.bg_card,
+            fg=self.palette.text_primary,
+            selectcolor=self.palette.bg_root,
+            activebackground=self.palette.bg_card,
+            activeforeground=self.palette.text_primary,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Checkbutton(
+            extra_row,
+            text="Edge Auto-Hide Peek",
+            variable=peek_var,
+            command=_toggle_peek,
+            bg=self.palette.bg_card,
+            fg=self.palette.text_primary,
+            selectcolor=self.palette.bg_root,
+            activebackground=self.palette.bg_card,
+            activeforeground=self.palette.text_primary,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="right")
 
         self._anchor_dropdown(win, self.cap_btn)
         win.bind("<Escape>", lambda _e: self._close_dropdowns())
@@ -3331,6 +3630,7 @@ class TokenMeterApp:
     def _bring_to_front(self) -> None:
         """Raises the widget above all other windows (even when PIN is off)."""
         try:
+            self._dock_show_full()
             self.root.deiconify()
             self.root.attributes("-topmost", True)
             self.root.lift()
@@ -3703,6 +4003,19 @@ class TokenMeterApp:
             "critical": warn_red,
         }
         self.status_banner_lbl.config(text=f"> {msg}", fg=lvl_colors.get(level, self.palette.text_primary))
+
+        # Update micro-mascot eye mood
+        fast_burn = any(
+            self._burn_etas.get(s.agent) is not None
+            and s.limit_5h_resets_at is not None
+            and float(self._burn_etas[s.agent] or 9999.0) < max(1.0, (s.limit_5h_resets_at - time.time()) / 60.0)
+            for s in visible_summaries
+        )
+        new_mood = compute_mascot_eye_mood(visible_summaries, self._refreshed_agents, time.time(), fast_burn=fast_burn)
+        if new_mood != self._eye_mood:
+            self._eye_mood = new_mood
+            self._draw_eye_o()
+
         self._fit_window()
 
     def _on_data_ready(self, tf: str, summaries: list[AgentSummary]) -> None:
@@ -3720,7 +4033,11 @@ class TokenMeterApp:
         warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
         warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
         now_ts = time.time()
+        today_key = datetime.now().strftime("%Y-%m-%d")
+        visible_summaries = [s for s in summaries if s.agent not in self.hidden_providers]
+        self._best_provider = select_best_provider(visible_summaries)
         refreshed_now: set[str] = set()
+        custom_limits = self.cfg.get("custom_limits") or {}
 
         for s in summaries:
             prev_avail, prev_reset = self._prev_5h_state.get(s.agent, (None, None))
@@ -3738,11 +4055,49 @@ class TokenMeterApp:
                 self._refreshed_at.pop(s.agent, None)
             if is_ref:
                 refreshed_now.add(s.agent)
+
+            # Opt-in local desktop toast / chime ONLY on genuine in-session refresh (<95% -> >=99.5%)
+            if (
+                self.notify_on_refresh
+                and s.avail_5h_pct is not None
+                and float(s.avail_5h_pct) >= 99.5
+                and prev_avail is not None
+                and prev_avail < 95.0
+            ):
+                self._tray.notify(
+                    "Quota Refreshed to 100%",
+                    f"{s.display_name} 5-hour quota just refreshed — ready to build!",
+                    chime=True,
+                )
+
+            # Record burn-rate history (last 30 minutes of 5h avail_pct samples)
+            hist = self._burn_history.setdefault(s.agent, [])
+            if s.avail_5h_pct is not None:
+                avail_f = float(s.avail_5h_pct)
+                if not hist or (now_ts - hist[-1][0]) >= 15.0 or abs(hist[-1][1] - avail_f) >= 0.1:
+                    hist.append((now_ts, avail_f))
+                hist[:] = [(t, p) for (t, p) in hist if (now_ts - t) <= 1800.0]
+            burn_eta = compute_burn_eta_minutes(hist, now_ts)
+            self._burn_etas[s.agent] = burn_eta
+
+            # Weekly budget pace guardrail (>20% of weekly quota burned today)
+            c7 = int((custom_limits.get(s.agent) or {}).get("7d_tokens") or 0) or None
+            wk_guard = compute_weekly_pace_guardrail(s, today_key, custom_7d_cap=c7)
+
             self._prev_5h_state[s.agent] = (s.avail_5h_pct, s.limit_5h_resets_at)
 
+            is_best = self._best_provider == s.agent
             card = self.cards.get(s.agent)
             if card:
-                card.update_data(s, total_5h_all, total_7d_all, is_refreshed=is_ref)
+                card.update_data(
+                    s,
+                    total_5h_all,
+                    total_7d_all,
+                    is_refreshed=is_ref,
+                    is_best=is_best,
+                    burn_eta_mins=burn_eta,
+                    weekly_guard_pct=wk_guard,
+                )
             cp = self.compact_pills.get(s.agent)
             if cp:
                 pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
@@ -3750,7 +4105,7 @@ class TokenMeterApp:
                     avail = max(0.0, min(100.0, float(s.avail_5h_pct)))
                     disp_pct = avail if self.bar_mode == "left" else max(0.0, min(100.0, 100.0 - avail))
                     prefix = "" if s.limit_5h_is_live else "~"
-                    ref_cue = "✦ " if is_ref else ""
+                    ref_cue = "✦ " if is_ref else ("★ " if is_best else "")
                     if avail < 20.0:
                         txt_col = warn_red
                         bar_col = warn_red
