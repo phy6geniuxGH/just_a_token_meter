@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.10.0";
+const APP_VERSION: &str = "0.1.11.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -146,6 +146,163 @@ fn is_recently_refreshed_5h(
     (false, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EyeMood {
+    Normal,
+    Refreshed,
+    Alert,
+    Sleepy,
+}
+
+fn format_eta_mins(mins: f32) -> String {
+    let m = mins.round().max(1.0) as u32;
+    if m >= 60 {
+        format!("~{}h{:02}m", m / 60, m % 60)
+    } else {
+        format!("~{}m", m)
+    }
+}
+
+fn compute_burn_eta_minutes(samples: &[(i64, f32)], now_ts: i64) -> Option<f32> {
+    let recent: Vec<(i64, f32)> = samples
+        .iter()
+        .copied()
+        .filter(|(t, _)| now_ts - *t <= 1800)
+        .collect();
+    if recent.len() < 2 {
+        return None;
+    }
+    let (t0, p0) = recent[0];
+    let (t1, p1) = recent[recent.len() - 1];
+    let dt_min = (t1 - t0) as f32 / 60.0;
+    if dt_min < 1.0 {
+        return None;
+    }
+    let drop = p0 - p1;
+    if drop <= 0.25 || p1 <= 0.0 {
+        return None;
+    }
+    let rate = drop / dt_min;
+    if rate <= 0.02 {
+        return None;
+    }
+    let eta = p1 / rate;
+    if eta > 600.0 {
+        return None;
+    }
+    Some(eta.max(1.0))
+}
+
+fn select_best_provider(summaries: &[AgentSummary], hidden: &HashSet<String>) -> Option<String> {
+    let candidates: Vec<&AgentSummary> = summaries
+        .iter()
+        .filter(|s| !hidden.contains(&s.agent))
+        .filter(|s| s.avail_5h_pct.map_or(false, |p| p > 0.0))
+        .collect();
+    if candidates.len() < 2 {
+        return None;
+    }
+    candidates
+        .into_iter()
+        .max_by(|a, b| {
+            let a5 = (a.avail_5h_pct.unwrap_or(0.0) * 10.0).round() as i32;
+            let b5 = (b.avail_5h_pct.unwrap_or(0.0) * 10.0).round() as i32;
+            let a7 = (a.avail_7d_pct.unwrap_or(-1.0) * 10.0).round() as i32;
+            let b7 = (b.avail_7d_pct.unwrap_or(-1.0) * 10.0).round() as i32;
+            a5.cmp(&b5)
+                .then_with(|| a7.cmp(&b7))
+                .then_with(|| b.window_5h_tokens.cmp(&a.window_5h_tokens))
+        })
+        .map(|s| s.agent.clone())
+}
+
+fn compute_weekly_pace_guardrail(s: &AgentSummary, today_key: &str, custom_7d_m: f64) -> Option<f32> {
+    let today_tok = *s.daily_tokens.get(today_key).unwrap_or(&0) as f64;
+    if today_tok <= 0.0 {
+        return None;
+    }
+    let cap_7d = if let Some(a7) = s.avail_7d_pct {
+        if a7 < 98.0 && s.window_7d_tokens > 0 {
+            let used_frac = ((100.0 - a7) / 100.0).max(0.02) as f64;
+            Some(s.window_7d_tokens as f64 / used_frac)
+        } else if custom_7d_m > 0.0 {
+            Some(custom_7d_m * 1_000_000.0)
+        } else {
+            None
+        }
+    } else if custom_7d_m > 0.0 {
+        Some(custom_7d_m * 1_000_000.0)
+    } else {
+        None
+    }?;
+    if cap_7d <= 0.0 {
+        return None;
+    }
+    let pct = ((today_tok / cap_7d) * 100.0) as f32;
+    if pct > 20.0 { Some(pct) } else { None }
+}
+
+fn compute_mascot_eye_mood(
+    summaries: &[AgentSummary],
+    hidden: &HashSet<String>,
+    refreshed: &HashSet<String>,
+    now_ts: i64,
+    fast_burn: bool,
+) -> EyeMood {
+    let vis: Vec<&AgentSummary> = summaries
+        .iter()
+        .filter(|s| !hidden.contains(&s.agent))
+        .collect();
+    if fast_burn || vis.iter().any(|s| s.avail_5h_pct.map_or(false, |p| p < 20.0)) {
+        return EyeMood::Alert;
+    }
+    if vis.iter().any(|s| refreshed.contains(&s.agent)) {
+        return EyeMood::Refreshed;
+    }
+    let latest_act = vis.iter().filter_map(|s| s.last_activity).max();
+    match latest_act {
+        Some(ts) if now_ts - ts <= 1200 => EyeMood::Normal,
+        _ => EyeMood::Sleepy,
+    }
+}
+
+fn send_local_toast(title: String, msg: String) {
+    thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let t = title.replace('\'', "''");
+            let m = msg.replace('\'', "''");
+            let script = format!(
+                "[System.Media.SystemSounds]::Asterisk.Play(); \
+                 Add-Type -AssemblyName System.Windows.Forms; \
+                 $n = New-Object System.Windows.Forms.NotifyIcon; \
+                 $n.Icon = [System.Drawing.SystemIcons]::Information; \
+                 $n.Visible = $true; \
+                 $n.ShowBalloonTip(4500, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Info); \
+                 Start-Sleep -Milliseconds 4800; $n.Dispose()",
+                t, m
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]);
+            cmd.creation_flags(0x08000000);
+            let _ = cmd.output();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let esc_t = title.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc_m = msg.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = Command::new("osascript")
+                .args(["-e", &format!("display notification \"{}\" with title \"{}\" sound name \"Glass\"", esc_m, esc_t)])
+                .output();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("notify-send").args([&title, &msg]).output();
+        }
+    });
+}
+
 fn check_latest_release() -> Option<(String, String)> {
     let mut cmd = Command::new("curl");
     cmd.args(["-fsSL", "--max-time", "6", "-H", "Accept: application/vnd.github+json", RELEASES_API_URL]);
@@ -241,6 +398,13 @@ struct TokenMeterApp {
     prev_5h_state: HashMap<String, (Option<f32>, Option<i64>)>,
     refreshed_at: HashMap<String, i64>,
     refreshed_agents: HashSet<String>,
+    burn_history: HashMap<String, Vec<(i64, f32)>>,
+    burn_etas: HashMap<String, Option<f32>>,
+    best_provider: Option<String>,
+    eye_mood: EyeMood,
+    notify_on_refresh: bool,
+    edge_peek: bool,
+    peek_collapsed: bool,
     compact: bool,
     always_on_top: bool,
     theme_mode: ThemeMode,
@@ -281,6 +445,13 @@ impl TokenMeterApp {
             prev_5h_state: HashMap::new(),
             refreshed_at: HashMap::new(),
             refreshed_agents: HashSet::new(),
+            burn_history: HashMap::new(),
+            burn_etas: HashMap::new(),
+            best_provider: None,
+            eye_mood: EyeMood::Normal,
+            notify_on_refresh: false,
+            edge_peek: false,
+            peek_collapsed: false,
             compact: false,
             always_on_top: true,
             theme_mode: ThemeMode::Single,
@@ -394,6 +565,77 @@ impl TokenMeterApp {
             Stroke::new(1.5_f32, Color32::from_rgb(241, 245, 249)),
         );
         p.circle_filled(c, 1.8, accent);
+    }
+
+    fn draw_mascot_eye(ui: &mut egui::Ui, accent: Color32, mood: EyeMood, t_secs: f32, colorblind: bool) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), egui::Sense::hover());
+        let p = ui.painter();
+        let c = rect.center();
+        let blink_cycle = t_secs % 4.2;
+        let blinking = blink_cycle > 4.02;
+
+        if mood == EyeMood::Refreshed && !blinking {
+            let col = if colorblind {
+                Color32::from_rgb(0, 158, 115)
+            } else {
+                Color32::from_rgb(74, 222, 128)
+            };
+            let pts: Vec<Pos2> = (0..=8)
+                .map(|i| {
+                    let ang = std::f32::consts::PI * (0.15 + 0.70 * (i as f32 / 8.0));
+                    Pos2::new(c.x - ang.cos() * 4.6, c.y + 1.5 - ang.sin() * 3.6)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.7_f32, col)));
+            p.circle_filled(Pos2::new(c.x + 4.2, c.y - 3.6), 1.2, Color32::from_rgb(254, 240, 138));
+            return;
+        }
+
+        if blinking {
+            p.line_segment(
+                [Pos2::new(c.x - 4.8, c.y), Pos2::new(c.x + 4.8, c.y)],
+                Stroke::new(1.4_f32, Color32::from_rgb(148, 163, 184)),
+            );
+            return;
+        }
+
+        if mood == EyeMood::Sleepy {
+            p.circle_filled(c, 3.6, Color32::from_rgb(203, 213, 225));
+            p.circle_filled(Pos2::new(c.x, c.y + 0.8), 1.4, Color32::from_rgb(100, 116, 139));
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(c.x - 5.0, c.y - 4.5), Pos2::new(c.x + 5.0, c.y)),
+                CornerRadius::ZERO,
+                Color32::from_rgb(15, 18, 24),
+            );
+            p.line_segment(
+                [Pos2::new(c.x - 4.6, c.y), Pos2::new(c.x + 4.6, c.y)],
+                Stroke::new(1.2_f32, Color32::from_rgb(148, 163, 184)),
+            );
+            return;
+        }
+
+        let iris_col = if mood == EyeMood::Alert {
+            if colorblind {
+                Color32::from_rgb(213, 94, 0)
+            } else {
+                Color32::from_rgb(239, 68, 68)
+            }
+        } else {
+            accent
+        };
+        p.circle_filled(c, 4.6, Color32::from_rgb(226, 232, 240));
+        let gx = (t_secs * 1.1).sin() * 1.6;
+        let gy = (t_secs * 0.7).cos() * 0.8;
+        let ic = Pos2::new(c.x + gx, c.y + gy);
+        p.circle_filled(ic, 2.3, iris_col);
+        p.circle_filled(ic, 1.1, Color32::from_rgb(11, 16, 24));
+        p.circle_filled(Pos2::new(ic.x - 0.8, ic.y - 0.8), 0.7, Color32::WHITE);
+        if mood == EyeMood::Alert {
+            p.line_segment(
+                [Pos2::new(c.x - 4.5, c.y - 4.2), Pos2::new(c.x + 4.5, c.y - 2.6)],
+                Stroke::new(1.3_f32, iris_col),
+            );
+        }
     }
 
     fn draw_provider_logo(ui: &mut egui::Ui, kind: &str, color: Color32, size: f32) {
@@ -1075,10 +1317,45 @@ impl eframe::App for TokenMeterApp {
                     if is_ref {
                         refreshed_now.insert(s.agent.clone());
                     }
+                    if self.notify_on_refresh
+                        && s.avail_5h_pct.map_or(false, |a| a >= 99.5)
+                        && prev_avail.map_or(false, |pa| pa < 95.0)
+                    {
+                        send_local_toast(
+                            "Quota Refreshed to 100%".into(),
+                            format!("{} 5-hour quota just refreshed — ready to build!", s.display_name),
+                        );
+                    }
+                    let hist = self.burn_history.entry(s.agent.clone()).or_default();
+                    if let Some(a) = s.avail_5h_pct {
+                        let push_it = hist
+                            .last()
+                            .map_or(true, |(lt, lp)| (now_ts - *lt) >= 15 || (*lp - a).abs() >= 0.1);
+                        if push_it {
+                            hist.push((now_ts, a));
+                        }
+                        hist.retain(|(t, _)| now_ts - *t <= 1800);
+                    }
+                    let eta = compute_burn_eta_minutes(hist, now_ts);
+                    self.burn_etas.insert(s.agent.clone(), eta);
                     self.prev_5h_state
                         .insert(s.agent.clone(), (s.avail_5h_pct, s.resets_5h_at));
                 }
                 self.refreshed_agents = refreshed_now;
+                self.best_provider = select_best_provider(&data, &self.hidden_providers);
+                let fast_burn = data.iter().any(|s| {
+                    !self.hidden_providers.contains(&s.agent)
+                        && self.burn_etas.get(&s.agent).copied().flatten().map_or(false, |eta| {
+                            s.resets_5h_at.map_or(false, |r| eta < ((r - now_ts) as f32 / 60.0).max(1.0))
+                        })
+                });
+                self.eye_mood = compute_mascot_eye_mood(
+                    &data,
+                    &self.hidden_providers,
+                    &self.refreshed_agents,
+                    now_ts,
+                    fast_burn,
+                );
                 self.summaries = data;
                 self.rx = None;
             }
@@ -1123,6 +1400,20 @@ impl eframe::App for TokenMeterApp {
             .inner_margin(egui::Margin::same(10));
 
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            // Optional Edge Auto-Hide Peek: collapse to a thin hoverable strip when pointer leaves
+            if self.edge_peek {
+                let hovered = ctx.input(|i| i.pointer.has_pointer());
+                if !hovered && !self.peek_collapsed && !self.compact {
+                    self.peek_collapsed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(396.0, 34.0)));
+                } else if hovered && self.peek_collapsed {
+                    self.peek_collapsed = false;
+                    let target_h = if self.compact { 104.0 } else { 820.0 };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(396.0, target_h)));
+                }
+            } else if self.peek_collapsed {
+                self.peek_collapsed = false;
+            }
             // Reinforced thicker curved borders at the 4 rounded corners
             let full_rect = ui.max_rect().expand(9.5);
             paint_reinforced_corners(ui.painter(), full_rect, 8.0, border_col, 2.8);
@@ -1130,12 +1421,27 @@ impl eframe::App for TokenMeterApp {
             let header_resp = ui
                 .horizontal(|ui| {
                     Self::draw_gauge_icon(ui, accent);
+                    ui.spacing_mut().item_spacing.x = 1.0;
                     ui.label(
-                        RichText::new("TOKEN METER")
+                        RichText::new("T")
                             .strong()
                             .size(12.0)
                             .color(Color32::from_rgb(241, 245, 249)),
                     );
+                    Self::draw_mascot_eye(
+                        ui,
+                        accent,
+                        self.eye_mood,
+                        self.start_time.elapsed().as_secs_f32(),
+                        self.colorblind,
+                    );
+                    ui.label(
+                        RichText::new("KEN METER")
+                            .strong()
+                            .size(12.0)
+                            .color(Color32::from_rgb(241, 245, 249)),
+                    );
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
                         RichText::new("● 3s")
                             .size(10.0)
@@ -1256,6 +1562,10 @@ impl eframe::App for TokenMeterApp {
                                     self.dashboard_style = DashboardStyle::Classic;
                                 }
                             });
+                            ui.checkbox(&mut self.notify_on_refresh, "Notify on 100% Refresh");
+                            if ui.checkbox(&mut self.edge_peek, "Edge Auto-Hide Peek").changed() && !self.edge_peek {
+                                self.peek_collapsed = false;
+                            }
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("v{}", APP_VERSION)).size(9.5).color(text_muted));
@@ -1357,6 +1667,11 @@ impl eframe::App for TokenMeterApp {
                                                     (
                                                         format!("✦ {}{:.0}%", pref, disp),
                                                         Color32::from_rgb(74, 222, 128),
+                                                    )
+                                                } else if self.best_provider.as_deref() == Some(s.agent.as_str()) {
+                                                    (
+                                                        format!("★ {}{:.0}%", pref, disp),
+                                                        Color32::from_rgb(241, 245, 249),
                                                     )
                                                 } else {
                                                     (
@@ -1519,6 +1834,19 @@ impl eframe::App for TokenMeterApp {
                                             );
                                         });
                                 }
+                                if self.best_provider.as_deref() == Some(s.agent.as_str()) {
+                                    ui.label(
+                                        RichText::new("★")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(if self.colorblind {
+                                                Color32::from_rgb(0, 158, 115)
+                                            } else {
+                                                Color32::from_rgb(74, 222, 128)
+                                            }),
+                                    )
+                                    .on_hover_text("Best provider right now — highest available 5-hour headroom");
+                                }
                                 if self.refreshed_agents.contains(&s.agent) {
                                     egui::Frame::new()
                                         .fill(Color32::from_rgb(20, 83, 45))
@@ -1551,9 +1879,18 @@ impl eframe::App for TokenMeterApp {
 
                             ui.add_space(4.0);
 
-                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, win_secs) in [
-                                ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32),
-                                ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32),
+                            let today_key = Local::now().format("%Y-%m-%d").to_string();
+                            let c7_m = match s.agent.as_str() {
+                                "claude" => self.caps.claude_7d_m,
+                                "gemini" => self.caps.google_7d_m,
+                                _ => 0.0,
+                            };
+                            let wk_guard = compute_weekly_pace_guardrail(s, &today_key, c7_m);
+                            let burn_eta = self.burn_etas.get(&s.agent).copied().flatten();
+
+                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, win_secs, row_eta, row_guard) in [
+                                ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32, burn_eta, None),
+                                ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32, None, wk_guard),
                             ] {
                                 let avail = avail_opt.unwrap_or(0.0).clamp(0.0, 100.0);
                                 let used = (100.0 - avail).clamp(0.0, 100.0);
@@ -1587,12 +1924,31 @@ impl eframe::App for TokenMeterApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 // Left percentage & window label column (clickable to flip Left/Used)
+                                                let mut title_extra = format_tokens(tokens);
+                                                let mut title_col = Color32::from_rgb(148, 163, 184);
+                                                let mut tip = format!("{}: {:.0}% {} ({})", long_tag, disp_pct, mode_word, format_tokens(tokens));
+                                                if let Some(eta) = row_eta {
+                                                    let es = format_eta_mins(eta);
+                                                    tip.push_str(&format!(" · Burn ETA: {} to 0%", es));
+                                                    let hits_wall = resets_at.map_or(false, |r| {
+                                                        eta < ((r - Local::now().timestamp()) as f32 / 60.0).max(1.0)
+                                                    });
+                                                    if hits_wall {
+                                                        title_extra = format!("⚡{}→0%", es);
+                                                        title_col = warn_amb;
+                                                    }
+                                                }
+                                                if let Some(gp) = row_guard {
+                                                    tip.push_str(&format!(" · Weekly guardrail: {:.0}% burned today (>20%/d)", gp));
+                                                    title_extra = format!("⚠ {:.0}%/d", gp);
+                                                    title_col = warn_amb;
+                                                }
                                                 let left_resp = ui.vertical(|ui| {
-                                                    ui.set_width(92.0);
+                                                    ui.set_width(94.0);
                                                     ui.label(
-                                                        RichText::new(format!("{} · {}", long_tag, format_tokens(tokens)))
+                                                        RichText::new(format!("{} · {}", long_tag, title_extra))
                                                             .size(9.0)
-                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                            .color(title_col),
                                                     );
                                                     ui.horizontal(|ui| {
                                                         let (big_txt, small_txt, txt_col) = if let Some(_) = avail_opt {
@@ -1617,7 +1973,8 @@ impl eframe::App for TokenMeterApp {
 
                                                 // Right tall rounded bar with diagonal hatched track, pace marker & ETA pill
                                                 let bar_w = ui.available_width().max(80.0);
-                                                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 20.0), egui::Sense::hover());
+                                                let (rect, bar_resp) = ui.allocate_exact_size(Vec2::new(bar_w, 20.0), egui::Sense::hover());
+                                                bar_resp.on_hover_text(tip);
                                                 let p = ui.painter();
                                                 let track_bg = blend_color(bg_root, Color32::from_rgb(35, 42, 58), 0.55);
                                                 p.rect_filled(rect, CornerRadius::same(4), track_bg);

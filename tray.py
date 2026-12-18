@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import ctypes
 import math
+import shutil
+import subprocess
 import sys
 import threading
 from typing import Callable
@@ -55,6 +57,88 @@ class SystemTrayIcon:
                 ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
+
+    def notify(self, title: str, message: str, chime: bool = True) -> None:
+        """Displays a 100% local native desktop notification (+ optional gentle chime)."""
+        clean_title = (title or "Just a Token Meter").strip()[:63]
+        clean_msg = (message or "").strip()[:255]
+        if not clean_msg:
+            return
+
+        def _worker() -> None:
+            if sys.platform == "win32":
+                if chime:
+                    try:
+                        import winsound
+
+                        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    except Exception:
+                        pass
+                hwnd = self._hwnd
+                if hwnd:
+                    try:
+                        from ctypes import wintypes
+
+                        NIM_MODIFY = 0x00000001
+                        NIF_INFO = 0x00000010
+                        NIIF_INFO = 0x00000001
+
+                        class _NID(ctypes.Structure):
+                            _fields_ = [
+                                ("cbSize", wintypes.DWORD),
+                                ("hWnd", wintypes.HWND),
+                                ("uID", wintypes.UINT),
+                                ("uFlags", wintypes.UINT),
+                                ("uCallbackMessage", wintypes.UINT),
+                                ("hIcon", wintypes.HICON),
+                                ("szTip", wintypes.WCHAR * 128),
+                                ("dwState", wintypes.DWORD),
+                                ("dwStateMask", wintypes.DWORD),
+                                ("szInfo", wintypes.WCHAR * 256),
+                                ("uTimeoutOrVersion", wintypes.UINT),
+                                ("szInfoTitle", wintypes.WCHAR * 64),
+                                ("dwInfoFlags", wintypes.DWORD),
+                            ]
+
+                        nid = _NID()
+                        nid.cbSize = ctypes.sizeof(_NID)
+                        nid.hWnd = hwnd
+                        nid.uID = 1
+                        nid.uFlags = NIF_INFO
+                        nid.szInfoTitle = clean_title
+                        nid.szInfo = clean_msg
+                        nid.dwInfoFlags = NIIF_INFO
+                        ctypes.windll.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+                    except Exception:
+                        pass
+            elif sys.platform == "darwin":
+                try:
+                    esc_t = clean_title.replace("\\", "\\\\").replace('"', '\\"')
+                    esc_m = clean_msg.replace("\\", "\\\\").replace('"', '\\"')
+                    snd = ' sound name "Glass"' if chime else ""
+                    subprocess.run(
+                        ["osascript", "-e", f'display notification "{esc_m}" with title "{esc_t}"{snd}'],
+                        timeout=4,
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception:
+                    pass
+            else:
+                if shutil.which("notify-send"):
+                    try:
+                        subprocess.run(
+                            ["notify-send", clean_title, clean_msg],
+                            timeout=4,
+                            check=False,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="TokenMeterNotify", daemon=True).start()
 
     def _create_gauge_hicon(self, size: int = 32) -> int:
         """Creates a crisp 32x32 RGBA speedometer/gauge HICON in memory via CreateIconIndirect."""
