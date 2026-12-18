@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import collectors
+import themes
 import token_meter
 
 
@@ -201,6 +202,63 @@ class TestQuotaSyncRegression(unittest.TestCase):
         )
         self.assertGreater(token_meter._parse_version_tuple("v0.1.8.0"), token_meter._parse_version_tuple("0.1.7.1"))
         self.assertEqual(token_meter._parse_version_tuple("v0.1.7.1"), token_meter._parse_version_tuple("0.1.7.1"))
+
+    def test_refreshed_5h_detection_and_status_messaging(self) -> None:
+        now = 1_800_000_000.0
+        # Transition from 40% -> 100% triggers refreshed cue
+        is_ref, ts = token_meter.is_recently_refreshed_5h(
+            avail_5h_pct=100.0,
+            resets_5h_at=now + 17800.0,
+            now_ts=now,
+            prev_avail=40.0,
+            prev_reset=now - 10.0,
+            last_refreshed_at=None,
+        )
+        self.assertTrue(is_ref)
+        self.assertIsNotNone(ts)
+
+        # Fresh launch within first 15m of a 5h block (4h50m remaining) triggers refreshed cue
+        is_ref2, _ = token_meter.is_recently_refreshed_5h(
+            avail_5h_pct=100.0,
+            resets_5h_at=now + 17400.0,
+            now_ts=now,
+        )
+        self.assertTrue(is_ref2)
+
+        # Drops below 95% clears refreshed cue
+        is_ref3, ts3 = token_meter.is_recently_refreshed_5h(
+            avail_5h_pct=92.0,
+            resets_5h_at=now + 17400.0,
+            now_ts=now + 60.0,
+            prev_avail=100.0,
+            last_refreshed_at=now,
+        )
+        self.assertFalse(is_ref3)
+        self.assertIsNone(ts3)
+
+        # Status display messages with recently refreshed providers
+        self.assertEqual(
+            token_meter.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 65.0)], ["Claude"]),
+            ("Claude has just refreshed to 100% — ready to use!", "refreshed"),
+        )
+        self.assertEqual(
+            token_meter.compute_quota_status_message([("Claude", 10.0), ("OpenAI", 100.0)], ["OpenAI"]),
+            ("Claude near depletion — OpenAI just refreshed, switch over!", "critical"),
+        )
+        self.assertEqual(
+            token_meter.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 100.0)], ["Claude", "OpenAI"]),
+            ("All quotas just refreshed to 100% — let's build!", "refreshed"),
+        )
+
+    def test_wcag_contrast_enforced_for_black_and_dark_themes(self) -> None:
+        for dark_hex in ("#000000", "#0A0A0A", "#111827", "#1E1B4B"):
+            pal = themes.resolve_palette({"mode": "single", "single_color": dark_hex})
+            self.assertGreaterEqual(themes.contrast_ratio(pal.accent_fg, pal.bg_root), 4.5)
+            self.assertGreaterEqual(themes.contrast_ratio(pal.border, pal.bg_root), 2.2)
+            self.assertGreaterEqual(themes.contrast_ratio(pal.text_primary, pal.bg_card), 7.0)
+            self.assertGreaterEqual(themes.contrast_ratio(pal.text_secondary, pal.bg_card), 4.5)
+        self.assertEqual(themes.pick_readable_fg("#000000"), "#F8FAFC")
+        self.assertEqual(themes.pick_readable_fg("#FFFFFF"), "#0B1018")
 
 
 if __name__ == "__main__":
