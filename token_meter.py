@@ -80,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.11.0"
+APP_VERSION = "0.1.11.1"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 
@@ -205,7 +205,7 @@ def apply_window_rounding(
 
 
 def apply_concentric_round_rgn(widget: tk.Widget, radius: int = 5) -> None:
-    """Applies a concentric rounded corner clip region (Win32) to inner cards/panels."""
+    """Applies a concentric rounded corner clip region (Win32) to inner cards/panels (cached by size)."""
     if sys.platform != "win32":
         return
     try:
@@ -213,11 +213,15 @@ def apply_concentric_round_rgn(widget: tk.Widget, radius: int = 5) -> None:
         h = widget.winfo_height()
         if w < radius * 2 + 2 or h < radius * 2 + 2:
             return
+        key = (w, h, radius)
+        if getattr(widget, "_last_round_rgn", None) == key:
+            return
         hwnd = widget.winfo_id()
         d = radius * 2
         rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d)
         if rgn:
             ctypes.windll.user32.SetWindowRgn(ctypes.c_void_p(hwnd), ctypes.c_void_p(rgn), True)
+            setattr(widget, "_last_round_rgn", key)
     except Exception:
         pass
 
@@ -692,9 +696,9 @@ class WindowBarRow(tk.Frame):
         )
         self.limits_frame.grid_columnconfigure(1, weight=1)
 
-        self.lim_left = tk.Frame(self.limits_frame, bg=self._sub_bg, width=92)
+        self.lim_left = tk.Frame(self.limits_frame, bg=self._sub_bg, width=96, height=38)
         self.lim_left.grid(row=0, column=0, sticky="nsw", padx=(0, 8))
-        self.lim_left.grid_propagate(False)
+        self.lim_left.pack_propagate(False)
 
         self.lim_title_lbl = tk.Label(
             self.lim_left,
@@ -801,6 +805,16 @@ class WindowBarRow(tk.Frame):
         self.lim_mode_lbl.config(bg=self._sub_bg, fg=palette.text_muted)
         self.lim_canvas.config(bg=self._sub_bg)
         self._redraw()
+
+    def set_interactive_tint(self, row_bg: str, border_col: str) -> None:
+        """Lightweight border/bg tint for Interactive hover/pulse (zero canvas teardown or re-layout)."""
+        if row_bg != self._row_bg:
+            self._row_bg = row_bg
+            self.config(bg=row_bg)
+            self.classic_frame.config(bg=row_bg)
+            self.tag_lbl.config(bg=row_bg)
+            self.val_lbl.config(bg=row_bg)
+        self.limits_frame.config(highlightbackground=border_col)
 
     def set_flash_color(self, color: str) -> None:
         if not self._is_critical:
@@ -1081,8 +1095,10 @@ class AgentCard(tk.Frame):
         self._palette = palette
         self._on_interact = on_interact
         self._hovered = False
+        self._hover_leave_job: str | None = None
         self._pulse_level = 0.0
         self._pulse_job: str | None = None
+        self._last_surface_colors: tuple[str, str] | None = None
         self._last_model_usage: dict[str, int] = {}
         self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
         self._is_refreshed: bool = False
@@ -1227,16 +1243,32 @@ class AgentCard(tk.Frame):
         for child in widget.winfo_children():
             self._bind_interactive_tree(child)
 
+    def _cancel_hover_leave(self) -> None:
+        if self._hover_leave_job is not None:
+            try:
+                self.after_cancel(self._hover_leave_job)
+            except Exception:
+                pass
+            self._hover_leave_job = None
+
     def _on_hover_enter(self, _event: tk.Event[Any]) -> None:
         if not self._palette.interactive:
             return
+        self._cancel_hover_leave()
         if not self._hovered:
             self._hovered = True
-            self._refresh_surface()
+            self._apply_interactive_glow()
             if self._on_interact:
                 self._on_interact(self.accent)
 
     def _on_hover_leave(self, _event: tk.Event[Any]) -> None:
+        if not self._palette.interactive or not self._hovered:
+            return
+        self._cancel_hover_leave()
+        self._hover_leave_job = self.after(45, self._commit_hover_leave)
+
+    def _commit_hover_leave(self) -> None:
+        self._hover_leave_job = None
         if not self._palette.interactive or not self._hovered:
             return
         try:
@@ -1247,13 +1279,13 @@ class AgentCard(tk.Frame):
         except Exception:
             pass
         self._hovered = False
-        self._refresh_surface()
+        self._apply_interactive_glow()
 
     def _on_click(self, _event: tk.Event[Any]) -> None:
         if not self._palette.interactive:
             return
         self._pulse_level = 1.0
-        self._refresh_surface()
+        self._apply_interactive_glow()
         if self._on_interact:
             self._on_interact(self.accent)
         self._step_pulse()
@@ -1267,11 +1299,32 @@ class AgentCard(tk.Frame):
             self._pulse_job = None
         if self._pulse_level <= 0.02:
             self._pulse_level = 0.0
-            self._refresh_surface()
+            self._apply_interactive_glow()
             return
         self._pulse_level *= 0.72
-        self._refresh_surface()
+        self._apply_interactive_glow()
         self._pulse_job = self.after(45, self._step_pulse)
+
+    def _apply_interactive_glow(self) -> None:
+        """Flicker-free hover/pulse highlight: updates borders & tint only, never tears down canvases."""
+        bg, border = self._compute_card_colors()
+        if self._last_surface_colors == (bg, border):
+            return
+        self._last_surface_colors = (bg, border)
+        self.config(bg=bg, highlightbackground=border)
+        self.top_row.config(bg=bg)
+        self.logo_canvas.config(bg=bg)
+        self.name_lbl.config(bg=bg)
+        self.best_badge.config(bg=bg)
+        self.activity_lbl.config(bg=bg)
+        self.total_lbl.config(bg=bg)
+        self.models_frame.config(bg=bg)
+        self.reset_row.config(bg=bg)
+        self.reset_5h_lbl.config(bg=bg)
+        self.reset_7d_lbl.config(bg=bg)
+        sub_border = blend_hex(self._palette.card_border, border, 0.55)
+        self.bar_5h.set_interactive_tint(bg, sub_border)
+        self.bar_7d.set_interactive_tint(bg, sub_border)
 
     def _compute_card_colors(self) -> tuple[str, str]:
         p = self._palette
@@ -1298,6 +1351,7 @@ class AgentCard(tk.Frame):
     def _refresh_surface(self) -> None:
         p = self._palette
         bg, border = self._compute_card_colors()
+        self._last_surface_colors = (bg, border)
         ny = (self.card_index + 0.5) / 3.0
 
         self.config(bg=bg, highlightbackground=border)
