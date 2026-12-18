@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.9.0";
+const APP_VERSION: &str = "0.1.10.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -31,8 +31,25 @@ fn parse_version_tuple(tag: &str) -> Vec<u32> {
         .collect()
 }
 
-fn quota_status_message(provider_avails: &[(String, f32)]) -> (String, u8) {
+fn join_names(names: &[&str]) -> String {
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].to_string(),
+        2 => format!("{} and {}", names[0], names[1]),
+        _ => format!("{}, and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+    }
+}
+
+fn quota_status_message(provider_avails: &[(String, f32)], recently_refreshed: &[String]) -> (String, u8) {
+    let ref_strs: Vec<&str> = recently_refreshed
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
     if provider_avails.is_empty() {
+        if !ref_strs.is_empty() {
+            return (format!("{} has just refreshed — ready to use!", join_names(&ref_strs)), 5);
+        }
         return ("Let's build".into(), 0);
     }
     let low_names: Vec<&str> = provider_avails
@@ -43,18 +60,30 @@ fn quota_status_message(provider_avails: &[(String, f32)]) -> (String, u8) {
     if !low_names.is_empty() {
         let who = if provider_avails.len() >= 2 && low_names.len() == provider_avails.len() {
             "All".to_string()
-        } else if low_names.len() == 1 {
-            low_names[0].to_string()
-        } else if low_names.len() == 2 {
-            format!("{} and {}", low_names[0], low_names[1])
         } else {
-            format!(
-                "{}, and {}",
-                low_names[..low_names.len() - 1].join(", "),
-                low_names[low_names.len() - 1]
-            )
+            join_names(&low_names)
         };
+        let alt_ref: Vec<&str> = ref_strs
+            .iter()
+            .copied()
+            .filter(|n| !low_names.contains(n))
+            .collect();
+        if !alt_ref.is_empty() {
+            return (
+                format!("{} near depletion — {} just refreshed, switch over!", who, join_names(&alt_ref)),
+                4,
+            );
+        }
         return (format!("{} tokens near depletion. Wrap things up!", who), 4);
+    }
+    if !ref_strs.is_empty() {
+        if provider_avails.len() >= 2 && ref_strs.len() >= provider_avails.len() {
+            return ("All quotas just refreshed to 100% — let's build!".into(), 5);
+        }
+        if ref_strs.len() == 1 {
+            return (format!("{} has just refreshed to 100% — ready to use!", ref_strs[0]), 5);
+        }
+        return (format!("{} just refreshed to 100% — ready to use!", join_names(&ref_strs)), 5);
     }
     let min_v = provider_avails
         .iter()
@@ -69,6 +98,52 @@ fn quota_status_message(provider_avails: &[(String, f32)]) -> (String, u8) {
     } else {
         ("We can still get through this".into(), 3)
     }
+}
+
+fn is_recently_refreshed_5h(
+    avail_5h_pct: Option<f32>,
+    resets_5h_at: Option<i64>,
+    now_ts: i64,
+    prev_avail: Option<f32>,
+    prev_reset: Option<i64>,
+    last_refreshed_at: Option<i64>,
+) -> (bool, Option<i64>) {
+    let Some(raw) = avail_5h_pct else {
+        return (false, None);
+    };
+    let avail = raw.clamp(0.0, 100.0);
+    if avail < 95.0 {
+        return (false, None);
+    }
+    let mut ref_ts = last_refreshed_at;
+    if avail >= 99.5 {
+        let jumped_up = prev_avail.map_or(false, |p| p < 95.0);
+        let window_rolled = match (prev_reset, resets_5h_at) {
+            (Some(pr), Some(nr)) => (nr - pr) > 60,
+            _ => false,
+        };
+        let just_started = resets_5h_at.map_or(false, |r| {
+            let rem = r - now_ts;
+            (16800..=18300).contains(&rem)
+        });
+        if jumped_up || window_rolled || (just_started && ref_ts.is_none()) {
+            ref_ts = Some(now_ts);
+        }
+    }
+    if let Some(ts) = ref_ts {
+        if now_ts - ts <= 900 {
+            return (true, Some(ts));
+        }
+    }
+    if avail >= 99.5 {
+        if let Some(r) = resets_5h_at {
+            let rem = r - now_ts;
+            if (16800..=18300).contains(&rem) {
+                return (true, Some(ref_ts.unwrap_or(now_ts)));
+            }
+        }
+    }
+    (false, None)
 }
 
 fn check_latest_release() -> Option<(String, String)> {
@@ -127,6 +202,18 @@ enum ChartMode {
     Area,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarMode {
+    Left,
+    Used,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashboardStyle {
+    Limits,
+    Classic,
+}
+
 const DAILY_RANGES: [(&str, usize); 6] = [
     ("3D", 3),
     ("5D", 5),
@@ -149,6 +236,11 @@ struct TokenMeterApp {
     hidden_providers: HashSet<String>,
     show_models: bool,
     show_charts: bool,
+    bar_mode: BarMode,
+    dashboard_style: DashboardStyle,
+    prev_5h_state: HashMap<String, (Option<f32>, Option<i64>)>,
+    refreshed_at: HashMap<String, i64>,
+    refreshed_agents: HashSet<String>,
     compact: bool,
     always_on_top: bool,
     theme_mode: ThemeMode,
@@ -184,6 +276,11 @@ impl TokenMeterApp {
             hidden_providers: HashSet::new(),
             show_models: true,
             show_charts: true,
+            bar_mode: BarMode::Left,
+            dashboard_style: DashboardStyle::Limits,
+            prev_5h_state: HashMap::new(),
+            refreshed_at: HashMap::new(),
+            refreshed_agents: HashSet::new(),
             compact: false,
             always_on_top: true,
             theme_mode: ThemeMode::Single,
@@ -832,6 +929,79 @@ fn blend_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |u: u8| -> f32 {
+        let s = u as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn ensure_contrast(fg: Color32, bg: Color32, min_ratio: f32) -> Color32 {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let mut target = if relative_luminance(bg) < 0.35 {
+        Color32::from_rgb(241, 245, 249)
+    } else {
+        Color32::from_rgb(15, 23, 42)
+    };
+    if contrast_ratio(target, bg) < min_ratio {
+        target = if relative_luminance(bg) < 0.35 { Color32::WHITE } else { Color32::BLACK };
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    let mut best = target;
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5;
+        let cand = blend_color(fg, target, mid);
+        if contrast_ratio(cand, bg) >= min_ratio {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
+fn paint_reinforced_corners(painter: &egui::Painter, rect: Rect, radius: f32, col: Color32, width: f32) {
+    let r = radius.min(rect.width() * 0.25).min(rect.height() * 0.25);
+    let corners = [
+        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.top() + r), 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, 0.5 * std::f32::consts::PI),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+    ];
+    for (center, a0, a1) in corners {
+        let pts: Vec<Pos2> = (0..=10)
+            .map(|i| {
+                let ang = a0 + (a1 - a0) * (i as f32 / 10.0);
+                Pos2::new(center.x + ang.cos() * r, center.y + ang.sin() * r)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(width, col)));
+    }
+}
+
+fn format_compact_eta(resets_at: Option<i64>) -> Option<String> {
+    let ts = resets_at?;
+    let diff = (ts - Local::now().timestamp()).max(0);
+    if diff >= 86400 {
+        Some(format!("{}d {}h", diff / 86400, (diff % 86400) / 3600))
+    } else if diff >= 3600 {
+        Some(format!("{}h {}m", diff / 3600, (diff % 3600) / 60))
+    } else {
+        Some(format!("{}m", (diff / 60).max(1)))
+    }
+}
+
 fn hsv_to_color32(h: f32, s: f32, v: f32) -> Color32 {
     let i = (h * 6.0).floor() as i32;
     let f = h * 6.0 - i as f32;
@@ -881,6 +1051,34 @@ impl eframe::App for TokenMeterApp {
         }
         if let Some(rx) = &self.rx {
             if let Ok(data) = rx.try_recv() {
+                let now_ts = Local::now().timestamp();
+                let mut refreshed_now = HashSet::new();
+                for s in &data {
+                    let (prev_avail, prev_reset) = self
+                        .prev_5h_state
+                        .get(&s.agent)
+                        .copied()
+                        .unwrap_or((None, None));
+                    let (is_ref, new_ts) = is_recently_refreshed_5h(
+                        s.avail_5h_pct,
+                        s.resets_5h_at,
+                        now_ts,
+                        prev_avail,
+                        prev_reset,
+                        self.refreshed_at.get(&s.agent).copied(),
+                    );
+                    if let Some(ts) = new_ts {
+                        self.refreshed_at.insert(s.agent.clone(), ts);
+                    } else {
+                        self.refreshed_at.remove(&s.agent);
+                    }
+                    if is_ref {
+                        refreshed_now.insert(s.agent.clone());
+                    }
+                    self.prev_5h_state
+                        .insert(s.agent.clone(), (s.avail_5h_pct, s.resets_5h_at));
+                }
+                self.refreshed_agents = refreshed_now;
                 self.summaries = data;
                 self.rx = None;
             }
@@ -911,18 +1109,23 @@ impl eframe::App for TokenMeterApp {
             blend_color(Color32::from_rgb(127, 29, 29), Color32::from_rgb(239, 68, 68), flash_t)
         };
 
-        let accent = self.active_accent();
+        let raw_accent = self.active_accent();
         let bg_root = Color32::from_rgb(15, 18, 24);
         let bg_card = Color32::from_rgb(22, 27, 36);
         let text_muted = Color32::from_rgb(100, 116, 139);
+        let accent = ensure_contrast(raw_accent, bg_root, 4.8);
+        let border_col = ensure_contrast(raw_accent.gamma_multiply(0.65), bg_root, 2.4);
 
         let panel_frame = egui::Frame::new()
             .fill(bg_root)
-            .stroke(Stroke::new(1.0_f32, accent.gamma_multiply(0.6)))
+            .stroke(Stroke::new(1.1_f32, border_col))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(10));
 
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            // Reinforced thicker curved borders at the 4 rounded corners
+            let full_rect = ui.max_rect().expand(9.5);
+            paint_reinforced_corners(ui.painter(), full_rect, 8.0, border_col, 2.8);
             // Header
             let header_resp = ui
                 .horizontal(|ui| {
@@ -1036,6 +1239,25 @@ impl eframe::App for TokenMeterApp {
                             });
                             ui.separator();
                             ui.horizontal(|ui| {
+                                ui.label(RichText::new("Bar:").size(9.5).color(text_muted));
+                                if ui.selectable_label(self.bar_mode == BarMode::Left, "% Left").clicked() {
+                                    self.bar_mode = BarMode::Left;
+                                }
+                                if ui.selectable_label(self.bar_mode == BarMode::Used, "% Used").clicked() {
+                                    self.bar_mode = BarMode::Used;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Look:").size(9.5).color(text_muted));
+                                if ui.selectable_label(self.dashboard_style == DashboardStyle::Limits, "Limits").clicked() {
+                                    self.dashboard_style = DashboardStyle::Limits;
+                                }
+                                if ui.selectable_label(self.dashboard_style == DashboardStyle::Classic, "Classic").clicked() {
+                                    self.dashboard_style = DashboardStyle::Classic;
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("v{}", APP_VERSION)).size(9.5).color(text_muted));
                                 if ui.button("Check Updates").clicked() {
                                     self.trigger_update_check();
@@ -1113,21 +1335,32 @@ impl eframe::App for TokenMeterApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if let Some(avail) = s.avail_5h_pct {
+                                                let disp = if self.bar_mode == BarMode::Left {
+                                                    avail
+                                                } else {
+                                                    (100.0 - avail).clamp(0.0, 100.0)
+                                                };
+                                                let is_ref = self.refreshed_agents.contains(&s.agent);
                                                 let pref = if s.limit_5h_is_live { "" } else { "~" };
                                                 let (txt, col) = if avail < 20.0 {
-                                                    (format!("! {}{:.0}%", pref, avail), flash_red)
+                                                    (format!("! {}{:.0}%", pref, disp), flash_red)
                                                 } else if avail <= 25.0 {
                                                     (
-                                                        format!("{}{:.0}%", pref, avail),
+                                                        format!("{}{:.0}%", pref, disp),
                                                         if self.colorblind {
                                                             Color32::from_rgb(230, 159, 0)
                                                         } else {
                                                             Color32::from_rgb(245, 158, 11)
                                                         },
                                                     )
+                                                } else if is_ref {
+                                                    (
+                                                        format!("✦ {}{:.0}%", pref, disp),
+                                                        Color32::from_rgb(74, 222, 128),
+                                                    )
                                                 } else {
                                                     (
-                                                        format!("{}{:.0}%", pref, avail),
+                                                        format!("{}{:.0}%", pref, disp),
                                                         Color32::from_rgb(241, 245, 249),
                                                     )
                                                 };
@@ -1141,7 +1374,10 @@ impl eframe::App for TokenMeterApp {
                                 ui.add_space(3.0);
                                 let ratio = s
                                     .avail_5h_pct
-                                    .map(|a| (a / 100.0).clamp(0.0, 1.0))
+                                    .map(|a| {
+                                        let v = if self.bar_mode == BarMode::Left { a } else { 100.0 - a };
+                                        (v / 100.0).clamp(0.0, 1.0)
+                                    })
                                     .unwrap_or(0.0);
                                 let bar_col = match s.avail_5h_pct {
                                     Some(a) if a < 20.0 => flash_red,
@@ -1283,6 +1519,20 @@ impl eframe::App for TokenMeterApp {
                                             );
                                         });
                                 }
+                                if self.refreshed_agents.contains(&s.agent) {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(20, 83, 45))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(egui::Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("✦ Refreshed")
+                                                    .strong()
+                                                    .size(9.0)
+                                                    .color(Color32::from_rgb(134, 239, 172)),
+                                            );
+                                        });
+                                }
                                 ui.label(
                                     RichText::new(format_relative_time(s.last_activity))
                                         .size(10.0)
@@ -1301,75 +1551,200 @@ impl eframe::App for TokenMeterApp {
 
                             ui.add_space(4.0);
 
-                            for (tag, tokens, avail_opt, is_live) in [
-                                ("5h", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live),
-                                ("Wk", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live),
+                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, win_secs) in [
+                                ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32),
+                                ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32),
                             ] {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(tag).size(10.5).color(text_muted));
-                                    let avail = avail_opt.unwrap_or(0.0);
-                                    let warn_amb = if self.colorblind {
-                                        Color32::from_rgb(240, 228, 66)
-                                    } else {
-                                        Color32::from_rgb(245, 158, 11)
-                                    };
-                                    let bar_color = if avail_opt.is_some() && avail < 20.0 {
-                                        flash_red
-                                    } else if avail_opt.is_some() && avail <= 25.0 {
-                                        warn_amb
-                                    } else if self.theme_mode == ThemeMode::Gradient
-                                        || self.theme_mode == ThemeMode::Animated
-                                    {
-                                        accent
-                                    } else {
-                                        pcol
-                                    };
+                                let avail = avail_opt.unwrap_or(0.0).clamp(0.0, 100.0);
+                                let used = (100.0 - avail).clamp(0.0, 100.0);
+                                let disp_pct = if self.bar_mode == BarMode::Left { avail } else { used };
+                                let mode_word = if self.bar_mode == BarMode::Left { "left" } else { "used" };
+                                let ratio = (disp_pct / 100.0).clamp(0.0, 1.0);
+                                let warn_amb = if self.colorblind {
+                                    Color32::from_rgb(240, 228, 66)
+                                } else {
+                                    Color32::from_rgb(245, 158, 11)
+                                };
+                                let bar_color = if avail_opt.is_some() && avail < 20.0 {
+                                    flash_red
+                                } else if avail_opt.is_some() && avail <= 25.0 {
+                                    warn_amb
+                                } else if self.theme_mode == ThemeMode::Gradient
+                                    || self.theme_mode == ThemeMode::Animated
+                                {
+                                    accent
+                                } else {
+                                    pcol
+                                };
 
-                                    let label_text = if let Some(a) = avail_opt {
-                                        let alert = if a < 20.0 { "! " } else { "" };
-                                        let pfx = if is_live { "" } else { "~" };
-                                        format!("{}{}{:.0}% left ({})", alert, pfx, a, format_tokens(tokens))
-                                    } else {
-                                        format_tokens(tokens)
-                                    };
+                                if self.dashboard_style == DashboardStyle::Limits {
+                                    let sub_bg = blend_color(bg_root, bg_card, 0.35);
+                                    egui::Frame::new()
+                                        .fill(sub_bg)
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 40, 56)))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                // Left percentage & window label column (clickable to flip Left/Used)
+                                                let left_resp = ui.vertical(|ui| {
+                                                    ui.set_width(92.0);
+                                                    ui.label(
+                                                        RichText::new(format!("{} · {}", long_tag, format_tokens(tokens)))
+                                                            .size(9.0)
+                                                            .color(Color32::from_rgb(148, 163, 184)),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        let (big_txt, small_txt, txt_col) = if let Some(_) = avail_opt {
+                                                            let alert = if avail < 20.0 { "! " } else { "" };
+                                                            let pfx = if is_live { "" } else { "~" };
+                                                            let c = if avail <= 25.0 { bar_color } else { Color32::WHITE };
+                                                            (format!("{}{}{:.0}%", alert, pfx, disp_pct), mode_word, c)
+                                                        } else {
+                                                            (format_tokens(tokens), "used", Color32::WHITE)
+                                                        };
+                                                        ui.label(RichText::new(big_txt).strong().size(15.0).color(txt_col));
+                                                        ui.label(RichText::new(small_txt).size(9.5).color(text_muted));
+                                                    });
+                                                }).response.interact(egui::Sense::click());
+                                                if left_resp.on_hover_text("Click to switch between % left and % used").clicked() {
+                                                    self.bar_mode = if self.bar_mode == BarMode::Left {
+                                                        BarMode::Used
+                                                    } else {
+                                                        BarMode::Left
+                                                    };
+                                                }
 
-                                    let bar_w = (ui.available_width() - 138.0).max(40.0);
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(Vec2::new(bar_w, 6.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(2),
-                                        Color32::from_rgb(35, 42, 58),
-                                    );
-                                    let fill_w = rect.width() * (avail / 100.0).clamp(0.0, 1.0);
-                                    if fill_w > 0.5 {
-                                        let fill_rect =
-                                            Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-                                        ui.painter().rect_filled(fill_rect, CornerRadius::same(2), bar_color);
-                                    }
-                                    // Unlabeled 20% and 50% vertical reference ticks
-                                    let tick_col = Color32::from_rgba_unmultiplied(226, 232, 240, 140);
-                                    for frac in [0.20_f32, 0.50_f32] {
-                                        let tx = rect.left() + rect.width() * frac;
-                                        ui.painter().line_segment(
-                                            [Pos2::new(tx, rect.top()), Pos2::new(tx, rect.bottom())],
-                                            Stroke::new(1.0_f32, tick_col),
+                                                // Right tall rounded bar with diagonal hatched track, pace marker & ETA pill
+                                                let bar_w = ui.available_width().max(80.0);
+                                                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 20.0), egui::Sense::hover());
+                                                let p = ui.painter();
+                                                let track_bg = blend_color(bg_root, Color32::from_rgb(35, 42, 58), 0.55);
+                                                p.rect_filled(rect, CornerRadius::same(4), track_bg);
+
+                                                // Diagonal hatched stripes across unfilled track
+                                                let hatch_col = blend_color(track_bg, Color32::WHITE, 0.11);
+                                                let bh = rect.height();
+                                                let mut sx = rect.left() - bh;
+                                                while sx < rect.right() + bh {
+                                                    let xa = sx.max(rect.left() + 2.0);
+                                                    let xb = (sx + bh).min(rect.right() - 2.0);
+                                                    if xb > xa {
+                                                        let ya = rect.bottom() - (xa - sx);
+                                                        let yb = rect.bottom() - (xb - sx);
+                                                        p.line_segment([Pos2::new(xa, ya), Pos2::new(xb, yb)], Stroke::new(1.0_f32, hatch_col));
+                                                    }
+                                                    sx += 6.0;
+                                                }
+
+                                                // Solid fill bar
+                                                let fill_w = rect.width() * ratio;
+                                                if fill_w > 1.0 {
+                                                    let fill_col = if avail_opt.is_some() && avail <= 25.0 {
+                                                        bar_color
+                                                    } else {
+                                                        blend_color(bar_color, bg_card, 0.18)
+                                                    };
+                                                    p.rect_filled(
+                                                        Rect::from_min_size(rect.min, Vec2::new(fill_w.max(4.0), rect.height())),
+                                                        CornerRadius::same(4),
+                                                        fill_col,
+                                                    );
+                                                }
+
+                                                // White vertical time-pace marker
+                                                if let Some(ts) = resets_at {
+                                                    let rem = (ts - Local::now().timestamp()) as f32;
+                                                    if rem >= 0.0 && rem <= win_secs * 1.15 {
+                                                        let left_f = (rem / win_secs).clamp(0.0, 1.0);
+                                                        let pace_f = if self.bar_mode == BarMode::Left { left_f } else { 1.0 - left_f };
+                                                        let px = (rect.left() + rect.width() * pace_f).clamp(rect.left() + 2.0, rect.right() - 2.0);
+                                                        p.line_segment(
+                                                            [Pos2::new(px, rect.top() + 1.0), Pos2::new(px, rect.bottom() - 1.0)],
+                                                            Stroke::new(2.0_f32, Color32::from_rgb(248, 250, 252)),
+                                                        );
+                                                    }
+                                                }
+
+                                                // Embedded reset countdown pill on right side of track
+                                                if let Some(eta) = format_compact_eta(resets_at) {
+                                                    if rect.width() >= 76.0 {
+                                                        let pill_txt = format!("↻ {}", eta);
+                                                        let pill_w = (pill_txt.len() as f32 * 5.8 + 10.0).clamp(42.0, rect.width() - 8.0);
+                                                        let pr = Rect::from_min_max(
+                                                            Pos2::new(rect.right() - pill_w - 3.0, rect.top() + 2.5),
+                                                            Pos2::new(rect.right() - 3.0, rect.bottom() - 2.5),
+                                                        );
+                                                        p.rect_filled(pr, CornerRadius::same(3), Color32::from_rgba_unmultiplied(8, 11, 16, 215));
+                                                        p.rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 74)), egui::StrokeKind::Inside);
+                                                        p.text(
+                                                            pr.center(),
+                                                            egui::Align2::CENTER_CENTER,
+                                                            pill_txt,
+                                                            egui::FontId::monospace(8.5),
+                                                            Color32::from_rgb(203, 213, 225),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(2.0);
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(tag).size(10.5).color(text_muted));
+                                        let label_text = if let Some(_) = avail_opt {
+                                            let alert = if avail < 20.0 { "! " } else { "" };
+                                            let pfx = if is_live { "" } else { "~" };
+                                            format!("{}{}{:.0}% {} ({})", alert, pfx, disp_pct, mode_word, format_tokens(tokens))
+                                        } else {
+                                            format_tokens(tokens)
+                                        };
+
+                                        let bar_w = (ui.available_width() - 138.0).max(40.0);
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(Vec2::new(bar_w, 6.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(2),
+                                            Color32::from_rgb(35, 42, 58),
                                         );
-                                    }
+                                        let fill_w = rect.width() * ratio;
+                                        if fill_w > 0.5 {
+                                            let fill_rect =
+                                                Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+                                            ui.painter().rect_filled(fill_rect, CornerRadius::same(2), bar_color);
+                                        }
+                                        let tick_col = Color32::from_rgba_unmultiplied(226, 232, 240, 140);
+                                        let ticks = if self.bar_mode == BarMode::Left { [0.20_f32, 0.50_f32] } else { [0.50_f32, 0.80_f32] };
+                                        for frac in ticks {
+                                            let tx = rect.left() + rect.width() * frac;
+                                            ui.painter().line_segment(
+                                                [Pos2::new(tx, rect.top()), Pos2::new(tx, rect.bottom())],
+                                                Stroke::new(1.0_f32, tick_col),
+                                            );
+                                        }
 
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(label_text)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(if avail_opt.is_some() && avail <= 25.0 {
-                                                    bar_color
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let lbl_resp = ui.label(
+                                                RichText::new(label_text)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(if avail_opt.is_some() && avail <= 25.0 {
+                                                        bar_color
+                                                    } else {
+                                                        Color32::from_rgb(226, 232, 240)
+                                                    }),
+                                            ).interact(egui::Sense::click());
+                                            if lbl_resp.on_hover_text("Click to switch between % left and % used").clicked() {
+                                                self.bar_mode = if self.bar_mode == BarMode::Left {
+                                                    BarMode::Used
                                                 } else {
-                                                    Color32::from_rgb(226, 232, 240)
-                                                }),
-                                        );
+                                                    BarMode::Left
+                                                };
+                                            }
+                                        });
                                     });
-                                });
+                                }
                             }
 
                             // Proportional model highlight chips (4 cols for >=4 models so OpenAI=1 row, Google=2 rows)
@@ -1483,8 +1858,21 @@ impl eframe::App for TokenMeterApp {
                 .filter(|s| !self.hidden_providers.contains(&s.agent))
                 .filter_map(|s| s.avail_5h_pct.map(|p| (s.display_name.clone(), p)))
                 .collect();
-            let (banner_msg, banner_lvl) = quota_status_message(&provider_avails);
+            let recently_refreshed: Vec<String> = self
+                .summaries
+                .iter()
+                .filter(|s| !self.hidden_providers.contains(&s.agent) && self.refreshed_agents.contains(&s.agent))
+                .map(|s| s.display_name.clone())
+                .collect();
+            let (banner_msg, banner_lvl) = quota_status_message(&provider_avails, &recently_refreshed);
             let banner_col = match banner_lvl {
+                5 => {
+                    if self.colorblind {
+                        Color32::from_rgb(0, 158, 115)
+                    } else {
+                        Color32::from_rgb(74, 222, 128)
+                    }
+                }
                 0 => {
                     if self.colorblind {
                         Color32::from_rgb(0, 158, 115)
