@@ -933,11 +933,13 @@ class WindowBarRow(tk.Frame):
                 fill_col = blend_hex(self.accent, self._palette.bg_card, 0.18)
             self._draw_rounded_rect(c, 0, y0, fill_w, y1, 4, fill=fill_col)
 
-        # Vertical crisp white time-pace marker
-        pace_frac = self._compute_pace_fraction()
-        if pace_frac is not None and w >= 36:
-            px = max(3, min(w - 3, int(round(w * pace_frac))))
-            c.create_line(px, y0 + 1, px, y1 - 1, fill="#F8FAFC", width=2)
+        # Crisp 20% and 50% (left) / 50% and 80% (used) vertical visual-cue marks
+        if w >= 36:
+            tick_col = "#E2E8F0"
+            ticks = (0.20, 0.50) if self._bar_mode == "left" else (0.50, 0.80)
+            for frac in ticks:
+                tx = max(3, min(w - 3, int(round(w * frac))))
+                c.create_line(tx, y0 + 1, tx, y1 - 1, fill=tick_col, width=1.5)
 
         # Reset countdown pill embedded on right end of the bar
         eta = format_reset_countdown(self._resets_at)
