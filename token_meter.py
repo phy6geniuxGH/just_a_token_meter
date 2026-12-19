@@ -80,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.12.0"
+APP_VERSION = "0.1.12.1"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -1162,7 +1162,7 @@ class AgentCard(tk.Frame):
         # Continuous unbroken rounded card background & border canvas behind all children
         self._bg_canvas = tk.Canvas(self, bg=palette.bg_root, highlightthickness=0, bd=0)
         self._bg_canvas.place(x=0, y=0, relwidth=1.0, relheight=1.0)
-        self._bg_canvas.lower()
+        tk.Widget.lower(self._bg_canvas)
         self._bg_canvas.bind("<Configure>", self._on_bg_configure)
 
         # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
@@ -3377,8 +3377,46 @@ class TokenMeterApp:
         save_config(self.cfg)
         for card in self.cards.values():
             card.set_display_options(self.bar_mode, self.dashboard_style)
-        if self._summaries:
-            self._on_data_ready(self.timeframe, self._summaries)
+        self._refresh_compact_pills()
+
+    def _refresh_compact_pills(self) -> None:
+        if not self._summaries:
+            return
+        total_5h_all = sum(s.window_5h_tokens for s in self._summaries)
+        warn_amber = COLORBLIND_WARN_AMBER if self.palette.colorblind else WARN_AMBER
+        warn_red = COLORBLIND_WARN_RED if self.palette.colorblind else WARN_RED
+        for s in self._summaries:
+            cp = self.compact_pills.get(s.agent)
+            if not cp:
+                continue
+            pcol = provider_color(s.agent, s.accent_color, self.palette.colorblind)
+            is_ref = s.agent in self._refreshed_agents
+            is_best = self._best_provider == s.agent
+            if s.avail_5h_pct is not None:
+                avail = max(0.0, min(100.0, float(s.avail_5h_pct)))
+                disp_pct = avail if self.bar_mode == "left" else max(0.0, min(100.0, 100.0 - avail))
+                prefix = "" if s.limit_5h_is_live else "~"
+                ref_cue = "✦ " if is_ref else ("★ " if is_best else "")
+                if avail < 20.0:
+                    txt_col, bar_col, pct_txt = warn_red, warn_red, f"! {prefix}{disp_pct:.0f}%"
+                    cp["is_critical"] = True
+                elif avail <= 25.0:
+                    txt_col, bar_col, pct_txt = warn_amber, warn_amber, f"{prefix}{disp_pct:.0f}%"
+                    cp["is_critical"] = False
+                else:
+                    txt_col = "#4ADE80" if is_ref else self.palette.text_primary
+                    bar_col = pcol
+                    pct_txt = f"{ref_cue}{prefix}{disp_pct:.0f}%"
+                    cp["is_critical"] = False
+                cp["pct_lbl"].config(text=pct_txt, fg=txt_col)
+                cp["ratio"] = disp_pct / 100.0
+                cp["bar_color"] = bar_col
+            else:
+                cp["pct_lbl"].config(text="5h", fg=self.palette.text_muted)
+                cp["ratio"] = (s.window_5h_tokens / total_5h_all) if total_5h_all > 0 else 0.0
+                cp["bar_color"] = pcol
+                cp["is_critical"] = False
+            self._redraw_compact_bar(cp, self.palette)
 
     def _toggle_bar_mode(self) -> None:
         self._set_bar_mode("used" if self.bar_mode == "left" else "left")
