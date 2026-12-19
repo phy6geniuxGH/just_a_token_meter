@@ -80,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.12.1"
+APP_VERSION = "0.1.13.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -1100,20 +1100,23 @@ def draw_rounded_card_bg(
 
 
 def draw_bug_icon(canvas: tk.Canvas, fg: str, bg: str) -> None:
-    """Draws a crisp 13x13 vector bug icon for the Report Bug / Feedback button."""
+    """Draws a bold, unmistakable 16x16 vector bug icon for the top-bar Report Bug / Feedback button."""
     canvas.config(bg=bg)
     canvas.delete("all")
-    # Head & antennae
-    canvas.create_oval(4.5, 2.0, 8.5, 5.2, fill=fg, outline="")
-    canvas.create_line(5.2, 2.4, 3.8, 1.0, fill=fg, width=1.0)
-    canvas.create_line(7.8, 2.4, 9.2, 1.0, fill=fg, width=1.0)
-    # Body shell + center wing line
-    canvas.create_oval(3.5, 4.2, 9.5, 11.2, outline=fg, width=1.2)
-    canvas.create_line(6.5, 4.6, 6.5, 11.0, fill=fg, width=1.0)
-    # 6 legs (3 per side)
-    for y in (5.8, 7.8, 9.8):
-        canvas.create_line(1.6, y, 3.5, y, fill=fg, width=1.0)
-        canvas.create_line(9.5, y, 11.4, y, fill=fg, width=1.0)
+    # Head & curved antennae
+    canvas.create_oval(5.5, 2.5, 10.5, 6.2, fill=fg, outline="")
+    canvas.create_line(6.2, 2.8, 4.2, 1.0, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(9.8, 2.8, 11.8, 1.0, fill=fg, width=1.4, capstyle="round")
+    # Solid filled body shell with contrasting center wing split
+    canvas.create_oval(4.0, 5.2, 12.0, 14.0, fill=fg, outline=fg, width=1.0)
+    canvas.create_line(8.0, 5.6, 8.0, 13.6, fill=bg, width=1.4)
+    # 6 bold legs (3 per side)
+    canvas.create_line(1.5, 6.4, 4.2, 7.2, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(1.2, 9.5, 4.0, 9.5, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(1.8, 12.6, 4.4, 11.8, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(14.5, 6.4, 11.8, 7.2, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(14.8, 9.5, 12.0, 9.5, fill=fg, width=1.4, capstyle="round")
+    canvas.create_line(14.2, 12.6, 11.6, 11.8, fill=fg, width=1.4, capstyle="round")
 
 
 class AgentCard(tk.Frame):
@@ -1736,6 +1739,7 @@ class TokenMeterApp:
         self.root.bind("<Button-3>", self._show_context_menu)
         if sys.platform == "darwin":
             self.root.bind("<Button-2>", self._show_context_menu)
+        self.root.bind("<Button-1>", self._on_root_click_dismiss_dropdowns, add="+")
         self.root.bind("<Escape>", lambda _e: self._toggle_compact())
         self.root.bind("<Enter>", self._on_root_enter, add="+")
         self.root.bind("<Leave>", self._on_root_leave, add="+")
@@ -2221,12 +2225,34 @@ class TokenMeterApp:
 
         self.cap_btn = self._make_icon_btn(
             self.ctrl_frame,
-            "OPT▾",
+            "⚙",
             self._open_budgets_dialog,
-            tooltip="Options: token caps, Live CLI Sync & update checks",
-            small=True,
+            tooltip="Settings: token caps, bar display, dashboard look, sync & updates",
+            small=False,
         )
         self.cap_btn.pack(side="left")
+
+        # Bold top-bar Report Bug / Send Feedback icon button
+        self.bug_btn = tk.Canvas(
+            self.ctrl_frame,
+            width=16,
+            height=16,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.bug_btn.pack(side="left", padx=(2, 2))
+        self.bug_btn.bind("<Button-1>", lambda _e: webbrowser.open(ISSUES_CHOOSE_URL))
+        self.bug_btn.bind(
+            "<Enter>",
+            lambda _e: draw_bug_icon(self.bug_btn, "#F87171", self.palette.bg_pill),
+        )
+        self.bug_btn.bind(
+            "<Leave>",
+            lambda _e: draw_bug_icon(self.bug_btn, self.palette.text_secondary, self.palette.bg_root),
+        )
+        attach_tooltip(self.bug_btn, "Report a bug or send feedback (GitHub Issues)")
 
         self.models_btn = tk.Label(
             self.ctrl_frame,
@@ -2472,22 +2498,6 @@ class TokenMeterApp:
         self.version_lbl.pack(side="left")
         self._bind_drag(self.version_lbl)
         attach_tooltip(self.version_lbl, f"Just a Token Meter v{APP_VERSION}")
-
-        # Crisp vector bug icon button for reporting bugs / sending feedback via GitHub Issues
-        self.bug_btn = tk.Canvas(
-            self.footer_center,
-            width=13,
-            height=13,
-            bg=self.palette.bg_root,
-            highlightthickness=0,
-            bd=0,
-            cursor="hand2",
-        )
-        self.bug_btn.pack(side="left", padx=(5, 0))
-        self.bug_btn.bind("<Button-1>", lambda _e: webbrowser.open(ISSUES_CHOOSE_URL))
-        self.bug_btn.bind("<Enter>", lambda _e: draw_bug_icon(self.bug_btn, "#F87171", self.palette.bg_root))
-        self.bug_btn.bind("<Leave>", lambda _e: draw_bug_icon(self.bug_btn, self.palette.text_muted, self.palette.bg_root))
-        attach_tooltip(self.bug_btn, "Report a bug or send feedback (GitHub Issues)")
 
     def _build_context_menu(self) -> None:
         self.menu = tk.Menu(
@@ -2777,7 +2787,7 @@ class TokenMeterApp:
         self.status_banner_lbl.config(bg=palette.bg_card)
         self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
         self.version_lbl.config(bg=palette.bg_root, fg=palette.text_dim)
-        draw_bug_icon(self.bug_btn, palette.text_muted, palette.bg_root)
+        draw_bug_icon(self.bug_btn, palette.text_secondary, palette.bg_root)
         self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
 
         self._draw_gauge_icon()
@@ -2859,6 +2869,31 @@ class TokenMeterApp:
         self._anim_phase = (self._anim_phase + 0.010) % 1.0
         self._apply_accent_frame(resolve_palette(self.theme_cfg, self._anim_phase))
         self._anim_job = self.root.after(ANIM_TICK_MS, self._tick_animation)
+
+    def _is_focus_in_window(self, win: tk.Toplevel) -> bool:
+        try:
+            focused = win.focus_get()
+            if focused is None:
+                return False
+            return focused.winfo_toplevel() is win
+        except Exception:
+            return False
+
+    def _on_root_click_dismiss_dropdowns(self, event: tk.Event[Any]) -> None:
+        if self._picking_color:
+            return
+        if self._theme_win is None and self._budgets_win is None:
+            return
+        w = getattr(event, "widget", None)
+        if w in (self.theme_btn, self.cap_btn):
+            return
+        try:
+            top = w.winfo_toplevel() if w is not None else None
+            if top is self._theme_win or top is self._budgets_win:
+                return
+        except Exception:
+            pass
+        self._close_dropdowns()
 
     def _close_dropdowns(self) -> None:
         for attr in ("_theme_win", "_budgets_win"):
@@ -3244,7 +3279,7 @@ class TokenMeterApp:
             lambda _e: win.after(
                 140,
                 lambda: self._close_dropdowns()
-                if (not self._picking_color and self._theme_win is win and win.focus_get() is None)
+                if (not self._picking_color and self._theme_win is win and not self._is_focus_in_window(win))
                 else None,
             ),
         )
@@ -3802,7 +3837,7 @@ class TokenMeterApp:
             lambda _e: win.after(
                 140,
                 lambda: self._close_dropdowns()
-                if (self._budgets_win is win and win.focus_get() is None)
+                if (self._budgets_win is win and not self._is_focus_in_window(win))
                 else None,
             ),
         )
