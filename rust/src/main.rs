@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.12.1";
+const APP_VERSION: &str = "0.1.13.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -1503,7 +1503,14 @@ impl eframe::App for TokenMeterApp {
                         {
                             self.show_models = !self.show_models;
                         }
-                        ui.menu_button("OPT▾", |ui| {
+                        ui.hyperlink_to(
+                            RichText::new("🐞")
+                                .size(11.5)
+                                .color(Color32::from_rgb(203, 213, 225)),
+                            ISSUES_CHOOSE_URL,
+                        )
+                        .on_hover_text("Report a bug or send feedback (GitHub Issues)");
+                        ui.menu_button("⚙", |ui| {
                             ui.label(RichText::new("Caps in Millions (0 = hide %)").strong().size(10.0));
                             ui.label(
                                 RichText::new("Reads Codex/Orca/Claude local caches (offline).")
@@ -2298,13 +2305,6 @@ impl eframe::App for TokenMeterApp {
                             .color(Color32::from_rgb(71, 85, 105)),
                     );
                 }
-                ui.hyperlink_to(
-                    RichText::new("🐞")
-                        .size(10.0)
-                        .color(text_muted),
-                    ISSUES_CHOOSE_URL,
-                )
-                .on_hover_text("Report a bug or send feedback (GitHub Issues)");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let right_txt = if !self.update_status.is_empty() {
                         self.update_status.clone()
