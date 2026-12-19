@@ -80,9 +80,10 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.11.1"
+APP_VERSION = "0.1.12.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
+ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
 
 
 def _parse_version_tuple(tag: str) -> tuple[int, ...]:
@@ -1063,6 +1064,58 @@ class WindowBarRow(tk.Frame):
         self._redraw()
 
 
+def draw_rounded_card_bg(
+    canvas: tk.Canvas,
+    w: int,
+    h: int,
+    radius: int,
+    fill_col: str,
+    border_col: str,
+    root_bg: str,
+) -> None:
+    """Draws a continuous, unbroken rounded card background & border (reinforced at curved corners)."""
+    if w < 10 or h < 10:
+        return
+    canvas.config(bg=root_bg)
+    canvas.delete("all")
+    r = max(4, min(radius, (w - 4) // 2, (h - 4) // 2))
+    x0, y0, x1, y1 = 1, 1, w - 2, h - 2
+    d = r * 2
+    # Exact circular rounded-rect fill (2 rects + 4 corner discs)
+    canvas.create_rectangle(x0 + r, y0, x1 - r, y1 + 1, fill=fill_col, outline="")
+    canvas.create_rectangle(x0, y0 + r, x1 + 1, y1 - r, fill=fill_col, outline="")
+    canvas.create_oval(x0, y0, x0 + d, y0 + d, fill=fill_col, outline="")
+    canvas.create_oval(x1 - d, y0, x1, y0 + d, fill=fill_col, outline="")
+    canvas.create_oval(x0, y1 - d, x0 + d, y1, fill=fill_col, outline="")
+    canvas.create_oval(x1 - d, y1 - d, x1, y1, fill=fill_col, outline="")
+    # Continuous unbroken border: crisp 1.2px straight sides + reinforced 1.8px rounded corner arcs
+    canvas.create_line(x0 + r, y0, x1 - r, y0, fill=border_col, width=1.2)
+    canvas.create_line(x0 + r, y1, x1 - r, y1, fill=border_col, width=1.2)
+    canvas.create_line(x0, y0 + r, x0, y1 - r, fill=border_col, width=1.2)
+    canvas.create_line(x1, y0 + r, x1, y1 - r, fill=border_col, width=1.2)
+    canvas.create_arc(x0, y0, x0 + d, y0 + d, start=90, extent=90, style="arc", outline=border_col, width=1.8)
+    canvas.create_arc(x1 - d, y0, x1, y0 + d, start=0, extent=90, style="arc", outline=border_col, width=1.8)
+    canvas.create_arc(x0, y1 - d, x0 + d, y1, start=180, extent=90, style="arc", outline=border_col, width=1.8)
+    canvas.create_arc(x1 - d, y1 - d, x1, y1, start=270, extent=90, style="arc", outline=border_col, width=1.8)
+
+
+def draw_bug_icon(canvas: tk.Canvas, fg: str, bg: str) -> None:
+    """Draws a crisp 13x13 vector bug icon for the Report Bug / Feedback button."""
+    canvas.config(bg=bg)
+    canvas.delete("all")
+    # Head & antennae
+    canvas.create_oval(4.5, 2.0, 8.5, 5.2, fill=fg, outline="")
+    canvas.create_line(5.2, 2.4, 3.8, 1.0, fill=fg, width=1.0)
+    canvas.create_line(7.8, 2.4, 9.2, 1.0, fill=fg, width=1.0)
+    # Body shell + center wing line
+    canvas.create_oval(3.5, 4.2, 9.5, 11.2, outline=fg, width=1.2)
+    canvas.create_line(6.5, 4.6, 6.5, 11.0, fill=fg, width=1.0)
+    # 6 legs (3 per side)
+    for y in (5.8, 7.8, 9.8):
+        canvas.create_line(1.6, y, 3.5, y, fill=fg, width=1.0)
+        canvas.create_line(9.5, y, 11.4, y, fill=fg, width=1.0)
+
+
 class AgentCard(tk.Frame):
     """Displays one agent's logo, tier, selected-window total, 5h/Wk bars, model chips, and reset footer."""
 
@@ -1083,11 +1136,10 @@ class AgentCard(tk.Frame):
     ) -> None:
         super().__init__(
             master,
-            bg=palette.bg_card,
-            highlightthickness=1,
-            highlightbackground=palette.card_border,
+            bg=palette.bg_root,
+            highlightthickness=0,
             padx=9,
-            pady=5,
+            pady=6,
         )
         self.agent_key = agent_key
         self.base_accent = accent
@@ -1101,9 +1153,17 @@ class AgentCard(tk.Frame):
         self._pulse_level = 0.0
         self._pulse_job: str | None = None
         self._last_surface_colors: tuple[str, str] | None = None
+        self._cur_bg: str = palette.bg_card
+        self._cur_border: str = palette.card_border
         self._last_model_usage: dict[str, int] = {}
         self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
         self._is_refreshed: bool = False
+
+        # Continuous unbroken rounded card background & border canvas behind all children
+        self._bg_canvas = tk.Canvas(self, bg=palette.bg_root, highlightthickness=0, bd=0)
+        self._bg_canvas.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self._bg_canvas.lower()
+        self._bg_canvas.bind("<Configure>", self._on_bg_configure)
 
         # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
         self.top_row = tk.Frame(self, bg=palette.bg_card)
@@ -1236,7 +1296,27 @@ class AgentCard(tk.Frame):
         attach_tooltip(self.reset_7d_lbl, "Next weekly (7-day) window reset time and remaining duration")
 
         self._bind_interactive_tree(self)
-        self.bind("<Configure>", lambda _e: apply_concentric_round_rgn(self, radius=5), add="+")
+
+    def _on_bg_configure(self, event: tk.Event[Any]) -> None:
+        draw_rounded_card_bg(
+            self._bg_canvas,
+            event.width,
+            event.height,
+            8,
+            self._cur_bg,
+            self._cur_border,
+            self._palette.bg_root,
+        )
+
+    def _redraw_card_frame(self, bg: str, border: str) -> None:
+        self._cur_bg = bg
+        self._cur_border = border
+        w = self._bg_canvas.winfo_width()
+        h = self._bg_canvas.winfo_height()
+        if w >= 10 and h >= 10:
+            draw_rounded_card_bg(
+                self._bg_canvas, w, h, 8, bg, border, self._palette.bg_root
+            )
 
     def _bind_interactive_tree(self, widget: tk.Widget) -> None:
         widget.bind("<Enter>", self._on_hover_enter, add="+")
@@ -1313,7 +1393,8 @@ class AgentCard(tk.Frame):
         if self._last_surface_colors == (bg, border):
             return
         self._last_surface_colors = (bg, border)
-        self.config(bg=bg, highlightbackground=border)
+        self.config(bg=self._palette.bg_root)
+        self._redraw_card_frame(bg, border)
         self.top_row.config(bg=bg)
         self.logo_canvas.config(bg=bg)
         self.name_lbl.config(bg=bg)
@@ -1356,7 +1437,8 @@ class AgentCard(tk.Frame):
         self._last_surface_colors = (bg, border)
         ny = (self.card_index + 0.5) / 3.0
 
-        self.config(bg=bg, highlightbackground=border)
+        self.config(bg=p.bg_root)
+        self._redraw_card_frame(bg, border)
         self.top_row.config(bg=bg)
         draw_provider_logo(self.logo_canvas, self.logo_kind, self.accent, bg)
         self.name_lbl.config(bg=bg, fg=p.text_primary)
@@ -2376,16 +2458,36 @@ class TokenMeterApp:
         )
         self.status_lbl.pack(side="right", padx=(0, 6))
 
+        self.footer_center = tk.Frame(self.footer_bottom, bg=self.palette.bg_root)
+        self.footer_center.pack(side="left", expand=True)
+        self._bind_drag(self.footer_center)
+
         self.version_lbl = tk.Label(
-            self.footer_bottom,
+            self.footer_center,
             text=f"v{APP_VERSION}",
             bg=self.palette.bg_root,
             fg=self.palette.text_dim,
             font=("Consolas", 7),
         )
-        self.version_lbl.pack(side="left", expand=True)
+        self.version_lbl.pack(side="left")
         self._bind_drag(self.version_lbl)
         attach_tooltip(self.version_lbl, f"Just a Token Meter v{APP_VERSION}")
+
+        # Crisp vector bug icon button for reporting bugs / sending feedback via GitHub Issues
+        self.bug_btn = tk.Canvas(
+            self.footer_center,
+            width=13,
+            height=13,
+            bg=self.palette.bg_root,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self.bug_btn.pack(side="left", padx=(5, 0))
+        self.bug_btn.bind("<Button-1>", lambda _e: webbrowser.open(ISSUES_CHOOSE_URL))
+        self.bug_btn.bind("<Enter>", lambda _e: draw_bug_icon(self.bug_btn, "#F87171", self.palette.bg_root))
+        self.bug_btn.bind("<Leave>", lambda _e: draw_bug_icon(self.bug_btn, self.palette.text_muted, self.palette.bg_root))
+        attach_tooltip(self.bug_btn, "Report a bug or send feedback (GitHub Issues)")
 
     def _build_context_menu(self) -> None:
         self.menu = tk.Menu(
@@ -2432,6 +2534,10 @@ class TokenMeterApp:
         self.menu.add_command(
             label="Copy Sync Diagnostics (Redacted)",
             command=self._copy_sync_diagnostics,
+        )
+        self.menu.add_command(
+            label="Report Bug / Send Feedback…",
+            command=lambda: webbrowser.open(ISSUES_CHOOSE_URL),
         )
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self._quit)
@@ -2666,10 +2772,12 @@ class TokenMeterApp:
 
         self.footer.config(bg=palette.bg_root)
         self.footer_bottom.config(bg=palette.bg_root)
+        self.footer_center.config(bg=palette.bg_root)
         self.status_banner_row.config(bg=palette.bg_card)
         self.status_banner_lbl.config(bg=palette.bg_card)
         self.grand_total_lbl.config(bg=palette.bg_root, fg=palette.text_primary)
         self.version_lbl.config(bg=palette.bg_root, fg=palette.text_dim)
+        draw_bug_icon(self.bug_btn, palette.text_muted, palette.bg_root)
         self.status_lbl.config(bg=palette.bg_root, fg=palette.text_muted)
 
         self._draw_gauge_icon()

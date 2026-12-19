@@ -14,11 +14,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.11.1";
+const APP_VERSION: &str = "0.1.12.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
     "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest";
+const ISSUES_CHOOSE_URL: &str =
+    "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose";
 
 fn parse_version_tuple(tag: &str) -> Vec<u32> {
     tag.trim()
@@ -1807,8 +1809,8 @@ impl eframe::App for TokenMeterApp {
 
                         let card_frame = egui::Frame::new()
                             .fill(bg_card)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-                            .corner_radius(CornerRadius::same(5))
+                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(38, 48, 68)))
+                            .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(8));
 
                         card_frame.show(ui, |ui| {
@@ -2296,6 +2298,13 @@ impl eframe::App for TokenMeterApp {
                             .color(Color32::from_rgb(71, 85, 105)),
                     );
                 }
+                ui.hyperlink_to(
+                    RichText::new("🐞")
+                        .size(10.0)
+                        .color(text_muted),
+                    ISSUES_CHOOSE_URL,
+                )
+                .on_hover_text("Report a bug or send feedback (GitHub Issues)");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let right_txt = if !self.update_status.is_empty() {
                         self.update_status.clone()

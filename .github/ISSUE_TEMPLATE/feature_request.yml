@@ -1,0 +1,17 @@
+name: "Feature Request / Feedback"
+description: "Suggest a new feature, UI enhancement, or general feedback"
+title: "[Idea]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your Idea or Feedback
+      description: What would make Just a Token Meter more useful or nicer to use?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Use Case / Mockup (Optional)
+      description: Share how you'd use it or drop a sketch/screenshot if helpful.
