@@ -14,11 +14,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.11.0";
+const APP_VERSION: &str = "0.1.12.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
     "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest";
+const ISSUES_CHOOSE_URL: &str =
+    "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose";
 
 fn parse_version_tuple(tag: &str) -> Vec<u32> {
     tag.trim()
@@ -1807,8 +1809,8 @@ impl eframe::App for TokenMeterApp {
 
                         let card_frame = egui::Frame::new()
                             .fill(bg_card)
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-                            .corner_radius(CornerRadius::same(5))
+                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(38, 48, 68)))
+                            .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::same(8));
 
                         card_frame.show(ui, |ui| {
@@ -1888,7 +1890,7 @@ impl eframe::App for TokenMeterApp {
                             let wk_guard = compute_weekly_pace_guardrail(s, &today_key, c7_m);
                             let burn_eta = self.burn_etas.get(&s.agent).copied().flatten();
 
-                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, win_secs, row_eta, row_guard) in [
+                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, _win_secs, row_eta, row_guard) in [
                                 ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32, burn_eta, None),
                                 ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32, None, wk_guard),
                             ] {
@@ -2009,16 +2011,19 @@ impl eframe::App for TokenMeterApp {
                                                     );
                                                 }
 
-                                                // White vertical time-pace marker
-                                                if let Some(ts) = resets_at {
-                                                    let rem = (ts - Local::now().timestamp()) as f32;
-                                                    if rem >= 0.0 && rem <= win_secs * 1.15 {
-                                                        let left_f = (rem / win_secs).clamp(0.0, 1.0);
-                                                        let pace_f = if self.bar_mode == BarMode::Left { left_f } else { 1.0 - left_f };
-                                                        let px = (rect.left() + rect.width() * pace_f).clamp(rect.left() + 2.0, rect.right() - 2.0);
+                                                // Crisp 20% and 50% (left) / 50% and 80% (used) vertical visual-cue marks
+                                                if rect.width() >= 36.0 {
+                                                    let ticks = if self.bar_mode == BarMode::Left {
+                                                        [0.20_f32, 0.50_f32]
+                                                    } else {
+                                                        [0.50_f32, 0.80_f32]
+                                                    };
+                                                    let tick_col = Color32::from_rgba_unmultiplied(226, 232, 240, 220);
+                                                    for frac in ticks {
+                                                        let tx = (rect.left() + rect.width() * frac).clamp(rect.left() + 2.0, rect.right() - 2.0);
                                                         p.line_segment(
-                                                            [Pos2::new(px, rect.top() + 1.0), Pos2::new(px, rect.bottom() - 1.0)],
-                                                            Stroke::new(2.0_f32, Color32::from_rgb(248, 250, 252)),
+                                                            [Pos2::new(tx, rect.top() + 1.0), Pos2::new(tx, rect.bottom() - 1.0)],
+                                                            Stroke::new(1.5_f32, tick_col),
                                                         );
                                                     }
                                                 }
@@ -2293,6 +2298,13 @@ impl eframe::App for TokenMeterApp {
                             .color(Color32::from_rgb(71, 85, 105)),
                     );
                 }
+                ui.hyperlink_to(
+                    RichText::new("🐞")
+                        .size(10.0)
+                        .color(text_muted),
+                    ISSUES_CHOOSE_URL,
+                )
+                .on_hover_text("Report a bug or send feedback (GitHub Issues)");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let right_txt = if !self.update_status.is_empty() {
                         self.update_status.clone()

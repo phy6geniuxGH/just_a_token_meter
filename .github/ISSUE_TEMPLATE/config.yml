@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "💬 General Feedback & Q&A"
+    url: "https://github.com/phy6geniuxGH/just_a_token_meter/discussions"
+    about: "Share feedback, ask questions, or vote on upcoming features."
