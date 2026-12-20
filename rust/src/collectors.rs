@@ -358,6 +358,102 @@ fn compute_fixed_window(
     }
 }
 
+/// Projects a server quota reading (taken at `rec_ts`) onto `now_ts`.
+/// Returns (used_pct, resets_at, is_live, window_tokens). Mirrors Python `_project_quota_reading`:
+/// - current window, no tokens since the reading -> exact server value (live)
+/// - current window, tokens since -> server value + delta / calibrated capacity (estimate)
+/// - window already reset but not re-polled -> roll forward, estimate from tokens since reset
+/// The capacity is calibrated from the reading itself (tokens in window up to `rec_ts` / used
+/// fraction) instead of a fixed default cap, which cache-read heavy logs badly overshoot.
+#[allow(clippy::too_many_arguments)]
+fn project_quota_reading(
+    events: &[(i64, u64)],
+    window_secs: i64,
+    now_ts: i64,
+    rec_ts: i64,
+    used_pct: Option<f64>,
+    resets_at: Option<i64>,
+    default_cap: f64,
+    recurring: bool,
+    snap_hour: bool,
+) -> Option<(f64, Option<i64>, bool, u64)> {
+    let used_pct = used_pct?.clamp(0.0, 100.0);
+    let sum_where = |f: &dyn Fn(i64) -> bool| -> u64 {
+        events.iter().filter(|(ts, _)| f(*ts)).map(|(_, t)| *t).sum()
+    };
+
+    let Some(resets_at) = resets_at else {
+        if rec_ts <= 0 || now_ts - rec_ts >= window_secs {
+            return None;
+        }
+        let delta = sum_where(&|ts| ts > rec_ts);
+        let win_tok = sum_where(&|ts| ts >= rec_ts - window_secs);
+        if delta == 0 || now_ts - rec_ts < 120 {
+            return Some((used_pct, None, true, win_tok));
+        }
+        if default_cap > 0.0 {
+            let used = (used_pct + delta as f64 / default_cap * 100.0).min(100.0);
+            return Some((used, None, false, win_tok));
+        }
+        return Some((used_pct, None, false, win_tok));
+    };
+
+    let old_start = resets_at - window_secs;
+    let mut cap = default_cap;
+    if rec_ts > 0 && used_pct >= 1.0 {
+        let tok_at_reading = sum_where(&|ts| ts >= old_start && ts <= rec_ts);
+        if tok_at_reading > 0 {
+            cap = tok_at_reading as f64 / (used_pct / 100.0);
+        }
+    }
+
+    if resets_at > now_ts {
+        let win_tok = sum_where(&|ts| ts >= old_start);
+        let delta = sum_where(&|ts| ts >= old_start && rec_ts > 0 && ts > rec_ts);
+        if delta == 0 || (rec_ts > 0 && now_ts - rec_ts < 120) {
+            return Some((used_pct, Some(resets_at), true, win_tok));
+        }
+        if cap <= 0.0 {
+            return Some((used_pct, Some(resets_at), false, win_tok));
+        }
+        let used = (used_pct + delta as f64 / cap * 100.0).min(100.0);
+        return Some((used, Some(resets_at), false, win_tok));
+    }
+
+    // Window already reset but the provider has not been re-polled yet.
+    let (new_start, new_reset) = if recurring {
+        let k = (now_ts - resets_at) / window_secs + 1;
+        let nr = resets_at + k * window_secs;
+        (nr - window_secs, nr)
+    } else {
+        let mut after: Vec<i64> = events
+            .iter()
+            .filter(|(ts, t)| *ts >= resets_at && *t > 0)
+            .map(|(ts, _)| *ts)
+            .collect();
+        after.sort_unstable();
+        let mut start: Option<i64> = None;
+        for ts in after {
+            if start.map_or(true, |st| ts >= st + window_secs) {
+                start = Some(if snap_hour { (ts / 3600) * 3600 } else { ts });
+            }
+        }
+        match start {
+            Some(st) if st + window_secs > now_ts => (st, st + window_secs),
+            _ => return Some((0.0, None, true, 0)),
+        }
+    };
+    let count_from = new_start.max(resets_at);
+    let win_tok = sum_where(&|ts| ts >= count_from);
+    if win_tok == 0 {
+        return Some((0.0, Some(new_reset), true, 0));
+    }
+    if cap <= 0.0 {
+        return None;
+    }
+    Some(((win_tok as f64 / cap * 100.0).min(100.0), Some(new_reset), false, win_tok))
+}
+
 struct CachedWindow {
     pct: Option<f64>,
     resets_at: Option<i64>,
@@ -395,6 +491,7 @@ fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_claude(
     home: &Path,
     cutoff: Option<i64>,
@@ -402,6 +499,8 @@ fn collect_claude(
     _cutoff_7d: i64,
     cutoff_hist: i64,
     caps: &CustomCaps,
+    orca: &LiveQuotaMap,
+    live_cli: &LiveQuotaMap,
 ) -> AgentSummary {
     let mut total_tokens = 0u64;
     let mut last_act: Option<i64> = None;
@@ -491,72 +590,43 @@ fn collect_claude(
     let mut limit_5h_is_live = false;
     let mut limit_7d_is_live = false;
 
+    // Project the ~/.claude.json reading onto `now` (Claude Code only refreshes it while running).
+    let mut base_5h_ts = 0i64;
+    let mut base_7d_ts = 0i64;
     if let Some(cu) = cached_util {
-        if let Some(w) = cu.five_hour {
-            if let Some(r5) = w.resets_at {
-                if r5 > now_ts {
-                    resets_5h_at = Some(r5);
-                    let win5_start = r5 - 5 * 3600;
-                    w5 = all_events
-                        .iter()
-                        .filter(|(ts, _)| *ts >= win5_start)
-                        .map(|(_, t)| *t)
-                        .sum();
-                    let delta_5h: u64 = all_events
-                        .iter()
-                        .filter(|(ts, _)| *ts >= win5_start && fetched_ts > 0 && *ts > fetched_ts)
-                        .map(|(_, t)| *t)
-                        .sum();
-                    if let Some(pct5) = w.pct {
-                        if delta_5h == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
-                            avail_5h_pct = Some((100.0 - pct5.clamp(0.0, 100.0)) as f32);
-                            limit_5h_is_live = true;
-                        } else if caps.claude_5h_m > 0.0 {
-                            let used = (pct5 + (delta_5h as f64 / (caps.claude_5h_m * 1_000_000.0)) * 100.0)
-                                .clamp(0.0, 100.0);
-                            avail_5h_pct = Some((100.0 - used) as f32);
-                            limit_5h_is_live = false;
-                        }
-                    } else {
-                        avail_5h_pct = pct_from_cap(w5, caps.claude_5h_m);
-                    }
-                }
+        for (is_5h, win) in [(true, cu.five_hour), (false, cu.seven_day)] {
+            let Some(w) = win else { continue };
+            if w.resets_at.is_none() {
+                continue;
             }
-        }
-        if let Some(w) = cu.seven_day {
-            if let Some(r7) = w.resets_at {
-                if r7 > now_ts {
-                    resets_7d_at = Some(r7);
-                    let win7_start = r7 - 7 * 86400;
-                    w7 = all_events
-                        .iter()
-                        .filter(|(ts, _)| *ts >= win7_start)
-                        .map(|(_, t)| *t)
-                        .sum();
-                    let delta_7d: u64 = all_events
-                        .iter()
-                        .filter(|(ts, _)| *ts >= win7_start && fetched_ts > 0 && *ts > fetched_ts)
-                        .map(|(_, t)| *t)
-                        .sum();
-                    if let Some(pct7) = w.pct {
-                        if delta_7d == 0 || (fetched_ts > 0 && now_ts - fetched_ts < 120) {
-                            avail_7d_pct = Some((100.0 - pct7.clamp(0.0, 100.0)) as f32);
-                            limit_7d_is_live = true;
-                        } else if caps.claude_7d_m > 0.0 {
-                            let used = (pct7 + (delta_7d as f64 / (caps.claude_7d_m * 1_000_000.0)) * 100.0)
-                                .clamp(0.0, 100.0);
-                            avail_7d_pct = Some((100.0 - used) as f32);
-                            limit_7d_is_live = false;
-                        }
-                    } else {
-                        avail_7d_pct = pct_from_cap(w7, caps.claude_7d_m);
-                    }
-                }
+            let (win_secs, cap, recurring) = if is_5h {
+                (5 * 3600, caps.claude_5h_m * 1_000_000.0, false)
+            } else {
+                (7 * 86400, caps.claude_7d_m * 1_000_000.0, true)
+            };
+            let Some((used, r_at, live, win_tok)) = project_quota_reading(
+                &all_events, win_secs, now_ts, fetched_ts, w.pct, w.resets_at, cap, recurring, true,
+            ) else {
+                continue;
+            };
+            let avail = Some((100.0 - used).clamp(0.0, 100.0) as f32);
+            if is_5h {
+                avail_5h_pct = avail;
+                limit_5h_is_live = live;
+                resets_5h_at = r_at;
+                w5 = win_tok;
+                base_5h_ts = fetched_ts;
+            } else {
+                avail_7d_pct = avail;
+                limit_7d_is_live = live;
+                resets_7d_at = r_at;
+                w7 = win_tok;
+                base_7d_ts = fetched_ts;
             }
         }
     }
 
-    AgentSummary {
+    let mut summary = AgentSummary {
         agent: "claude".into(),
         display_name: "Claude".into(),
         tier: detect_claude_tier(home),
@@ -574,7 +644,12 @@ fn collect_claude(
         last_activity: last_act,
         model_usage: finalize_models("claude", &models),
         daily_tokens: daily,
-    }
+    };
+    let caps_live = (caps.claude_5h_m * 1_000_000.0, caps.claude_7d_m * 1_000_000.0);
+    apply_live_overrides(
+        &mut summary, now_ts, orca, live_cli, (base_5h_ts, base_7d_ts), &all_events, caps_live, true, true,
+    );
+    summary
 }
 
 fn collect_openai(
@@ -584,12 +659,12 @@ fn collect_openai(
     cutoff_7d: i64,
     cutoff_hist: i64,
     orca: &LiveQuotaMap,
-) -> (AgentSummary, i64) {
+    live_cli: &LiveQuotaMap,
+) -> AgentSummary {
     let mut total_tokens = 0u64;
     let mut w5 = 0u64;
     let mut w7 = 0u64;
-    let mut all_5h_events: Vec<(i64, u64)> = Vec::new();
-    let mut all_7d_events: Vec<(i64, u64)> = Vec::new();
+    let mut all_events: Vec<(i64, u64)> = Vec::new();
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
@@ -619,7 +694,7 @@ fn collect_openai(
             let mtime = file_mtime(path);
             let mut prev_total = 0u64;
             let mut cur_model = String::new();
-            let mut file_rl: Option<Value> = None;
+            let mut file_rl: Option<(i64, Value)> = None;
 
             for line in BufReader::new(file).lines().flatten() {
                 if !line.contains("\"token_count\"")
@@ -650,7 +725,9 @@ fn collect_openai(
                 }
                 if let Some(rl) = payload.get("rate_limits") {
                     if rl.get("primary").is_some() || rl.get("secondary").is_some() {
-                        file_rl = Some(rl.clone());
+                        // Remember when the reading was taken (resets_in_seconds + projection).
+                        let rl_ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
+                        file_rl = Some((rl_ts, rl.clone()));
                     }
                 }
                 let Some(tot_obj) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
@@ -666,13 +743,12 @@ fn collect_openai(
                 let delta = cur_tot - prev_total;
                 prev_total = cur_tot;
                 let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
+                all_events.push((ts, delta));
                 if ts >= cutoff_5h {
                     w5 += delta;
-                    all_5h_events.push((ts, delta));
                 }
                 if ts >= cutoff_7d {
                     w7 += delta;
-                    all_7d_events.push((ts, delta));
                 }
                 if ts >= cutoff_hist {
                     *daily.entry(day_key(ts)).or_insert(0) += delta;
@@ -684,9 +760,9 @@ fn collect_openai(
                     *models.entry(fam.to_string()).or_insert(0) += delta;
                 }
             }
-            if let Some(rl) = file_rl {
-                if latest_rl.as_ref().map_or(true, |(t, _)| mtime > *t) {
-                    latest_rl = Some((mtime, rl));
+            if let Some((rl_ts, rl)) = file_rl {
+                if latest_rl.as_ref().map_or(true, |(t, _)| rl_ts > *t) {
+                    latest_rl = Some((rl_ts, rl));
                 }
             }
         }
@@ -745,71 +821,56 @@ fn collect_openai(
     }
 
     let now_ts = Utc::now().timestamp();
-    let rl_ts = latest_rl.as_ref().map(|(m, _)| *m).unwrap_or(0);
+    let rl_ts = latest_rl.as_ref().map(|(t, _)| *t).unwrap_or(0);
     let mut avail_5h = None;
     let mut avail_7d = None;
+    let mut live_5h = false;
+    let mut live_7d = false;
     let mut resets_5h = None;
     let mut resets_7d = None;
-    let mut expired_r5: Option<i64> = None;
-    let mut expired_r7: Option<i64> = None;
+    let mut base_5h_ts = 0i64;
+    let mut base_7d_ts = 0i64;
     if let Some((_, rl)) = latest_rl {
-        if let Some(p) = rl.get("primary") {
-            let r5 = parse_ts(p.get("resets_at"));
-            if r5.map_or(true, |t| t > now_ts) {
-                if let Some(u) = p.get("used_percent").and_then(Value::as_f64) {
-                    avail_5h = Some((100.0 - u).clamp(0.0, 100.0) as f32);
-                }
-                resets_5h = r5;
+        for (is_5h, key, default_secs) in [(true, "primary", 5 * 3600), (false, "secondary", 7 * 86400)] {
+            let Some(win) = rl.get(key) else { continue };
+            let Some(used) = win.get("used_percent").and_then(Value::as_f64) else {
+                continue;
+            };
+            let win_secs = win
+                .get("window_minutes")
+                .and_then(Value::as_f64)
+                .map(|m| (m * 60.0) as i64)
+                .filter(|s| *s > 0)
+                .unwrap_or(default_secs);
+            let r_at = parse_ts(win.get("resets_at")).or_else(|| {
+                win.get("resets_in_seconds")
+                    .and_then(Value::as_f64)
+                    .filter(|_| rl_ts > 0)
+                    .map(|secs| rl_ts + secs as i64)
+            });
+            let Some((u, r, live, win_tok)) = project_quota_reading(
+                &all_events, win_secs, now_ts, rl_ts, Some(used), r_at, 0.0, false, false,
+            ) else {
+                continue;
+            };
+            let avail = Some((100.0 - u).clamp(0.0, 100.0) as f32);
+            if is_5h {
+                avail_5h = avail;
+                live_5h = live;
+                resets_5h = r;
+                w5 = win_tok;
+                base_5h_ts = rl_ts;
             } else {
-                expired_r5 = r5;
-            }
-        }
-        if let Some(s) = rl.get("secondary") {
-            let r7 = parse_ts(s.get("resets_at"));
-            if r7.map_or(true, |t| t > now_ts) {
-                if let Some(u) = s.get("used_percent").and_then(Value::as_f64) {
-                    avail_7d = Some((100.0 - u).clamp(0.0, 100.0) as f32);
-                }
-                resets_7d = r7;
-            } else {
-                expired_r7 = r7;
+                avail_7d = avail;
+                live_7d = live;
+                resets_7d = r;
+                w7 = win_tok;
+                base_7d_ts = rl_ts;
             }
         }
     }
 
-    if let Some((o5, o7)) = orca.get("codex") {
-        if let Some(r5) = o5.as_ref().and_then(|x| x.resets_at) {
-            if r5 <= now_ts && expired_r5.map_or(true, |e| r5 > e) {
-                expired_r5 = Some(r5);
-            }
-        }
-        if let Some(r7) = o7.as_ref().and_then(|x| x.resets_at) {
-            if r7 <= now_ts && expired_r7.map_or(true, |e| r7 > e) {
-                expired_r7 = Some(r7);
-            }
-        }
-    }
-
-    if avail_5h.is_none() {
-        if let Some(er5) = expired_r5 {
-            w5 = all_5h_events
-                .iter()
-                .filter(|(ts, _)| *ts >= er5)
-                .map(|(_, t)| *t)
-                .sum();
-        }
-    }
-    if avail_7d.is_none() {
-        if let Some(er7) = expired_r7 {
-            w7 = all_7d_events
-                .iter()
-                .filter(|(ts, _)| *ts >= er7)
-                .map(|(_, t)| *t)
-                .sum();
-        }
-    }
-
-    let summary = AgentSummary {
+    let mut summary = AgentSummary {
         agent: "codex".into(),
         display_name: "OpenAI".into(),
         tier: detect_openai_tier(home),
@@ -820,17 +881,31 @@ fn collect_openai(
         window_7d_tokens: w7,
         avail_5h_pct: avail_5h,
         avail_7d_pct: avail_7d,
-        limit_5h_is_live: avail_5h.is_some(),
-        limit_7d_is_live: avail_7d.is_some(),
+        limit_5h_is_live: live_5h,
+        limit_7d_is_live: live_7d,
         resets_5h_at: resets_5h,
         resets_7d_at: resets_7d,
         last_activity: last_act,
         model_usage: finalize_models("codex", &models),
         daily_tokens: daily,
     };
-    (summary, rl_ts)
+    apply_live_overrides(
+        &mut summary, now_ts, orca, live_cli, (base_5h_ts, base_7d_ts), &all_events, (0.0, 0.0), false, false,
+    );
+    if summary.avail_5h_pct.is_none() && summary.window_5h_tokens == 0 {
+        summary.avail_5h_pct = Some(100.0);
+        summary.limit_5h_is_live = true;
+        summary.resets_5h_at = None;
+    }
+    if summary.avail_7d_pct.is_none() && summary.window_7d_tokens == 0 {
+        summary.avail_7d_pct = Some(100.0);
+        summary.limit_7d_is_live = true;
+        summary.resets_7d_at = None;
+    }
+    summary
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_google(
     home: &Path,
     cutoff: Option<i64>,
@@ -838,6 +913,8 @@ fn collect_google(
     _cutoff_7d: i64,
     cutoff_hist: i64,
     caps: &CustomCaps,
+    orca: &LiveQuotaMap,
+    live_cli: &LiveQuotaMap,
 ) -> AgentSummary {
     let mut total_tokens = 0u64;
     let mut last_act: Option<i64> = None;
@@ -910,7 +987,7 @@ fn collect_google(
     let (w5, resets_5h_at) = compute_fixed_window(&all_events, 5 * 3600, now_ts, false);
     let (w7, resets_7d_at) = compute_fixed_window(&all_events, 7 * 86400, now_ts, false);
 
-    AgentSummary {
+    let mut summary = AgentSummary {
         agent: "gemini".into(),
         display_name: "Google AI".into(),
         tier: detect_google_tier(home),
@@ -928,7 +1005,10 @@ fn collect_google(
         last_activity: last_act,
         model_usage: finalize_models("gemini", &models),
         daily_tokens: daily,
-    }
+    };
+    let caps_live = (caps.google_5h_m * 1_000_000.0, caps.google_7d_m * 1_000_000.0);
+    apply_live_overrides(&mut summary, now_ts, orca, live_cli, (0, 0), &all_events, caps_live, false, false);
+    summary
 }
 
 #[derive(Clone, Debug)]
@@ -1094,49 +1174,64 @@ pub fn sync_live_cli_quotas() -> LiveQuotaMap {
     out
 }
 
+/// Applies the freshest live quota reading (opt-in CLI sync or local Orca cache).
+/// A reading only wins when it is newer than the reading the summary is already based on
+/// (`existing_ts`, 0 = none). Stale or already-reset readings are projected onto `now`.
+#[allow(clippy::too_many_arguments)]
 fn apply_live_overrides(
     summary: &mut AgentSummary,
     now_ts: i64,
     orca: &LiveQuotaMap,
     cli: &LiveQuotaMap,
-    existing_ts: i64,
+    existing_ts: (i64, i64),
+    events: &[(i64, u64)],
+    default_caps: (f64, f64),
+    recurring_7d: bool,
+    snap_hour: bool,
 ) {
-    let pick = |is_5h: bool| -> Option<&LiveQuotaReading> {
+    for is_5h in [true, false] {
         let mut best: Option<&LiveQuotaReading> = None;
         for src in [orca, cli] {
             if let Some((r5, r7)) = src.get(&summary.agent) {
-                let item = if is_5h { r5.as_ref() } else { r7.as_ref() };
-                if let Some(rd) = item {
-                    if rd.resets_at.map_or(false, |r| r <= now_ts) {
-                        continue;
-                    }
-                    if rd.rec_ts > 0 && (now_ts - rd.rec_ts) > 6 * 3600 {
-                        continue;
-                    }
+                if let Some(rd) = if is_5h { r5.as_ref() } else { r7.as_ref() } {
                     if best.map_or(true, |b| rd.rec_ts > b.rec_ts) {
                         best = Some(rd);
                     }
                 }
             }
         }
-        best
-    };
-
-    if let Some(rd) = pick(true) {
-        if !summary.limit_5h_is_live || rd.rec_ts > existing_ts {
-            summary.avail_5h_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
-            summary.limit_5h_is_live = true;
-            if rd.resets_at.is_some() {
-                summary.resets_5h_at = rd.resets_at;
-            }
+        let Some(rd) = best else { continue };
+        let base_ts = if is_5h { existing_ts.0 } else { existing_ts.1 };
+        if base_ts > 0 && rd.rec_ts <= base_ts {
+            continue;
         }
-    }
-    if let Some(rd) = pick(false) {
-        if !summary.limit_7d_is_live || rd.rec_ts > existing_ts {
-            summary.avail_7d_pct = Some((100.0 - rd.used_pct).clamp(0.0, 100.0) as f32);
-            summary.limit_7d_is_live = true;
-            if rd.resets_at.is_some() {
-                summary.resets_7d_at = rd.resets_at;
+        let Some((used, r_at, live, win_tok)) = project_quota_reading(
+            events,
+            if is_5h { 5 * 3600 } else { 7 * 86400 },
+            now_ts,
+            rd.rec_ts,
+            Some(rd.used_pct),
+            rd.resets_at,
+            if is_5h { default_caps.0 } else { default_caps.1 },
+            recurring_7d && !is_5h,
+            snap_hour,
+        ) else {
+            continue;
+        };
+        let avail = Some((100.0 - used).clamp(0.0, 100.0) as f32);
+        if is_5h {
+            summary.avail_5h_pct = avail;
+            summary.limit_5h_is_live = live;
+            summary.resets_5h_at = r_at;
+            if !events.is_empty() {
+                summary.window_5h_tokens = win_tok;
+            }
+        } else {
+            summary.avail_7d_pct = avail;
+            summary.limit_7d_is_live = live;
+            summary.resets_7d_at = r_at;
+            if !events.is_empty() {
+                summary.window_7d_tokens = win_tok;
             }
         }
     }
@@ -1159,29 +1254,68 @@ pub fn collect_all(
 
     let mut out = Vec::new();
     if home.join(".claude").exists() {
-        let mut s = collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
-        apply_live_overrides(&mut s, now, &orca, live_cli, 0);
-        out.push(s);
+        out.push(collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, &orca, live_cli));
     }
     if home.join(".codex").exists() {
-        let (mut s, rl_ts) = collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, &orca);
-        apply_live_overrides(&mut s, now, &orca, live_cli, rl_ts);
-        if s.avail_5h_pct.is_none() && s.window_5h_tokens == 0 {
-            s.avail_5h_pct = Some(100.0);
-            s.limit_5h_is_live = true;
-            s.resets_5h_at = None;
-        }
-        if s.avail_7d_pct.is_none() && s.window_7d_tokens == 0 {
-            s.avail_7d_pct = Some(100.0);
-            s.limit_7d_is_live = true;
-            s.resets_7d_at = None;
-        }
-        out.push(s);
+        out.push(collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, &orca, live_cli));
     }
     if home.join(".gemini").exists() {
-        let mut s = collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps);
-        apply_live_overrides(&mut s, now, &orca, live_cli, 0);
-        out.push(s);
+        out.push(collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, &orca, live_cli));
     }
     out
+}
+
+#[cfg(test)]
+mod quota_projection_tests {
+    use super::project_quota_reading;
+
+    const H: i64 = 3600;
+    const D: i64 = 86400;
+
+    #[test]
+    fn weekly_rolls_forward_with_calibrated_cap_after_server_reset() {
+        let now = 1_800_000_000i64;
+        let r_old = now - 2 * D;
+        let events = vec![(r_old - 3 * D, 600_000_000u64), (now - D, 80_000_000u64)];
+        let (used, r_at, live, tok) = project_quota_reading(
+            &events, 7 * D, now, r_old - H, Some(60.0), Some(r_old), 700e6, true, true,
+        )
+        .unwrap();
+        assert!((used - 8.0).abs() < 1e-6);
+        assert_eq!(r_at, Some(r_old + 7 * D));
+        assert!(!live);
+        assert_eq!(tok, 80_000_000);
+    }
+
+    #[test]
+    fn stale_reading_uses_calibrated_delta() {
+        let now = 1_800_000_000i64;
+        let events = vec![(now - D, 100_000_000u64), (now - 600, 50_000_000u64)];
+        let (used, _, live, _) = project_quota_reading(
+            &events, 7 * D, now, now - H, Some(10.0), Some(now + 5 * D), 700e6, true, true,
+        )
+        .unwrap();
+        assert!((used - 15.0).abs() < 1e-6);
+        assert!(!live);
+    }
+
+    #[test]
+    fn expired_5h_without_new_tokens_is_full() {
+        let now = 1_800_000_000i64;
+        let events = vec![(now - 4 * H, 20_000_000u64)];
+        let (used, r_at, live, tok) = project_quota_reading(
+            &events, 5 * H, now, now - 3 * H, Some(40.0), Some(now - 600), 110e6, false, true,
+        )
+        .unwrap();
+        assert_eq!(used, 0.0);
+        assert_eq!(r_at, None);
+        assert!(live);
+        assert_eq!(tok, 0);
+    }
+
+    #[test]
+    fn reading_without_reset_expires_after_one_window() {
+        let now = 1_800_000_000i64;
+        assert!(project_quota_reading(&[], 5 * H, now, now - 6 * H, Some(70.0), None, 0.0, false, false).is_none());
+    }
 }

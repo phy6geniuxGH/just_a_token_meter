@@ -355,6 +355,85 @@ def _compute_fixed_window(
     return block_tokens, block_start, block_end
 
 
+def _project_quota_reading(
+    events: list[tuple[float, int]],
+    window_secs: int,
+    now_ts: float,
+    rec_ts: float,
+    used_pct: float | None,
+    resets_at: float | None,
+    default_cap: int = 0,
+    recurring: bool = False,
+    snap_hour: bool = False,
+) -> tuple[float, float | None, bool, int] | None:
+    """Projects a server quota reading (taken at `rec_ts`) onto `now_ts`.
+
+    Returns (used_pct, resets_at, is_live, window_tokens), or None when nothing reliable can be said.
+
+    - Reading still current, no local tokens since it was taken -> exact server value (live).
+    - Reading still current, local tokens since -> server value + delta / effective capacity (estimate).
+    - Reading's window already reset (provider not re-polled yet) -> roll into the next window and
+      estimate from tokens used since the reset (0 tokens -> exactly 0% used).
+
+    The effective capacity is calibrated from the reading itself (tokens logged inside the window up
+    to `rec_ts` divided by the server used fraction), so cache-read heavy token counts no longer get
+    divided by a fixed default cap (the cause of the "~20% left" vs real "92% left" desync).
+    """
+    if used_pct is None:
+        return None
+    used_pct = max(0.0, min(100.0, float(used_pct)))
+
+    if resets_at is None:
+        # No reset boundary known: trust the reading for at most one window length.
+        if rec_ts <= 0.0 or now_ts - rec_ts >= window_secs:
+            return None
+        delta = sum(t for ts, t in events if ts > rec_ts)
+        win_tok = sum(t for ts, t in events if ts >= rec_ts - window_secs)
+        if delta == 0 or now_ts - rec_ts < 120:
+            return used_pct, None, True, win_tok
+        if default_cap > 0:
+            return min(100.0, used_pct + delta / default_cap * 100.0), None, False, win_tok
+        return used_pct, None, False, win_tok
+
+    old_start = resets_at - window_secs
+    cap = float(default_cap)
+    if rec_ts > 0.0 and used_pct >= 1.0:
+        tok_at_reading = sum(t for ts, t in events if old_start <= ts <= rec_ts)
+        if tok_at_reading > 0:
+            cap = tok_at_reading / (used_pct / 100.0)
+
+    if resets_at > now_ts:
+        win_tok = sum(t for ts, t in events if ts >= old_start)
+        delta = sum(t for ts, t in events if ts >= old_start and rec_ts > 0.0 and ts > rec_ts)
+        if delta == 0 or (rec_ts > 0.0 and now_ts - rec_ts < 120):
+            return used_pct, resets_at, True, win_tok
+        if cap <= 0.0:
+            return used_pct, resets_at, False, win_tok
+        return min(100.0, used_pct + delta / cap * 100.0), resets_at, False, win_tok
+
+    # Window already reset but the provider has not been re-polled yet.
+    if recurring:
+        k = int((now_ts - resets_at) // window_secs) + 1
+        new_reset = resets_at + k * window_secs
+        new_start = new_reset - window_secs
+    else:
+        after = sorted(ts for ts, t in events if ts >= resets_at and t > 0)
+        new_start = None
+        for ts in after:
+            if new_start is None or ts >= new_start + window_secs:
+                new_start = float((int(ts) // 3600) * 3600) if snap_hour else ts
+        if new_start is None or new_start + window_secs <= now_ts:
+            return 0.0, None, True, 0
+        new_reset = new_start + window_secs
+    count_from = max(new_start, resets_at)
+    win_tok = sum(t for ts, t in events if ts >= count_from)
+    if win_tok == 0:
+        return 0.0, new_reset, True, 0
+    if cap <= 0.0:
+        return None
+    return min(100.0, win_tok / cap * 100.0), new_reset, False, win_tok
+
+
 def _init_model_usage(agent: str) -> dict[str, int]:
     return {name: 0 for name in CANONICAL_MODELS.get(agent, ())}
 
@@ -537,44 +616,58 @@ class UsageCollector:
         now_ts: float,
         existing_5h_ts: float = 0.0,
         existing_7d_ts: float = 0.0,
+        events: list[tuple[float, int]] | None = None,
+        recurring_7d: bool = False,
+        snap_hour: bool = False,
     ) -> None:
-        """Applies freshest non-expired live quota reading from opt-in CLI sync or local Orca cache."""
+        """Applies the freshest live quota reading (opt-in CLI sync or local Orca cache).
+
+        A reading only wins when it is newer than the reading the summary is already based on
+        (`existing_*_ts`). Stale or already-reset readings are projected onto `now` from local
+        token logs instead of being dropped or shown verbatim.
+        """
         orca = self._read_orca_quota_cache().get(summary.agent, {})
         cli = self._live_cli_quotas.get(summary.agent, {})
+        evs = events or []
+        cap_5h, cap_7d = self._get_caps(summary.agent)
 
         for win in ("5h", "7d"):
-            candidates: list[tuple[float, float, float | None]] = []
-            for src in (orca, cli):
-                item = src.get(win)
-                if not item:
-                    continue
-                rec_ts, used_pct, resets_at = item
-                # Skip expired windows (reset already passed) or stale >6h readings
-                if resets_at is not None and resets_at <= now_ts:
-                    continue
-                if rec_ts > 0.0 and (now_ts - rec_ts) > 6 * 3600:
-                    continue
-                candidates.append((rec_ts, used_pct, resets_at))
-
+            candidates = [src[win] for src in (orca, cli) if src.get(win)]
             if not candidates:
                 continue
-            candidates.sort(key=lambda t: t[0], reverse=True)
-            rec_ts, used_pct, resets_at = candidates[0]
-            avail = max(0.0, min(100.0, 100.0 - used_pct))
+            rec_ts, used_pct, resets_at = max(candidates, key=lambda t: t[0])
+            existing_ts = existing_5h_ts if win == "5h" else existing_7d_ts
+            has_value = (summary.limit_5h_pct if win == "5h" else summary.limit_7d_pct) is not None
+            if has_value and rec_ts <= existing_ts:
+                continue
+            proj = _project_quota_reading(
+                evs,
+                5 * 3600 if win == "5h" else 7 * 86400,
+                now_ts,
+                rec_ts,
+                used_pct,
+                resets_at,
+                default_cap=cap_5h if win == "5h" else cap_7d,
+                recurring=recurring_7d and win == "7d",
+                snap_hour=snap_hour,
+            )
+            if proj is None:
+                continue
+            used, r_at, live, win_tok = proj
             if win == "5h":
-                if not summary.limit_5h_is_live or rec_ts > existing_5h_ts:
-                    summary.limit_5h_pct = used_pct
-                    summary.avail_5h_pct = avail
-                    summary.limit_5h_is_live = True
-                    if resets_at:
-                        summary.limit_5h_resets_at = resets_at
+                summary.limit_5h_pct = used
+                summary.avail_5h_pct = max(0.0, 100.0 - used)
+                summary.limit_5h_is_live = live
+                summary.limit_5h_resets_at = r_at
+                if evs:
+                    summary.window_5h_tokens = win_tok
             else:
-                if not summary.limit_7d_is_live or rec_ts > existing_7d_ts:
-                    summary.limit_7d_pct = used_pct
-                    summary.avail_7d_pct = avail
-                    summary.limit_7d_is_live = True
-                    if resets_at:
-                        summary.limit_7d_resets_at = resets_at
+                summary.limit_7d_pct = used
+                summary.avail_7d_pct = max(0.0, 100.0 - used)
+                summary.limit_7d_is_live = live
+                summary.limit_7d_resets_at = r_at
+                if evs:
+                    summary.window_7d_tokens = win_tok
 
     def _get_caps(self, agent: str) -> tuple[int, int]:
         cfg = self.custom_limits.get(agent)
@@ -767,65 +860,61 @@ class UsageCollector:
         summary.limit_5h_resets_at = b5_end
         summary.limit_7d_resets_at = b7_end
 
-        # Merge cached server utilization & exact reset timestamps from ~/.claude.json
+        # Merge cached server utilization & exact reset timestamps from ~/.claude.json.
+        # Claude Code only refreshes this cache when it runs, so the reading is projected onto
+        # `now`: still-current windows get a calibrated delta, already-reset windows roll forward.
         cap_5h, cap_7d = self._get_caps("claude")
+        evs = [(e.timestamp, e.total_tokens) for e in all_events]
+        base_5h_ts = 0.0
+        base_7d_ts = 0.0
         if cached_util:
-            w5 = cached_util.get("five_hour")
-            if isinstance(w5, dict):
-                r5 = w5.get("resets_at")
-                if r5 and r5 > now_ts:
-                    summary.limit_5h_resets_at = r5
-                    win5_start = r5 - 5 * 3600
-                    summary.window_5h_tokens = sum(
-                        e.total_tokens for e in all_events if e.timestamp >= win5_start
-                    )
-                    delta_5h = sum(
-                        e.total_tokens
-                        for e in all_events
-                        if e.timestamp >= win5_start and fetched_ts > 0.0 and e.timestamp > fetched_ts
-                    )
-                    pct5 = w5.get("pct")
-                    if pct5 is not None:
-                        if delta_5h == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
-                            used5 = max(0.0, min(100.0, float(pct5)))
-                            summary.limit_5h_pct = used5
-                            summary.avail_5h_pct = max(0.0, 100.0 - used5)
-                            summary.limit_5h_is_live = True
-                        elif cap_5h > 0:
-                            used5 = max(0.0, min(100.0, float(pct5) + (delta_5h / cap_5h) * 100.0))
-                            summary.limit_5h_pct = used5
-                            summary.avail_5h_pct = max(0.0, 100.0 - used5)
-                            summary.limit_5h_is_live = False
-            w7 = cached_util.get("seven_day")
-            if isinstance(w7, dict):
-                r7 = w7.get("resets_at")
-                if r7 and r7 > now_ts:
-                    summary.limit_7d_resets_at = r7
-                    win7_start = r7 - 7 * 86400
-                    summary.window_7d_tokens = sum(
-                        e.total_tokens for e in all_events if e.timestamp >= win7_start
-                    )
-                    delta_7d = sum(
-                        e.total_tokens
-                        for e in all_events
-                        if e.timestamp >= win7_start and fetched_ts > 0.0 and e.timestamp > fetched_ts
-                    )
-                    pct7 = w7.get("pct")
-                    if pct7 is not None:
-                        if delta_7d == 0 or (fetched_ts > 0 and now_ts - fetched_ts < 120):
-                            used7 = max(0.0, min(100.0, float(pct7)))
-                            summary.limit_7d_pct = used7
-                            summary.avail_7d_pct = max(0.0, 100.0 - used7)
-                            summary.limit_7d_is_live = True
-                        elif cap_7d > 0:
-                            used7 = max(0.0, min(100.0, float(pct7) + (delta_7d / cap_7d) * 100.0))
-                            summary.limit_7d_pct = used7
-                            summary.avail_7d_pct = max(0.0, 100.0 - used7)
-                            summary.limit_7d_is_live = False
+            for key, win_secs, cap, recurring in (
+                ("five_hour", 5 * 3600, cap_5h, False),
+                ("seven_day", 7 * 86400, cap_7d, True),
+            ):
+                w = cached_util.get(key)
+                if not isinstance(w, dict) or not w.get("resets_at"):
+                    continue
+                proj = _project_quota_reading(
+                    evs,
+                    win_secs,
+                    now_ts,
+                    fetched_ts,
+                    w.get("pct"),
+                    w.get("resets_at"),
+                    default_cap=cap,
+                    recurring=recurring,
+                    snap_hour=True,
+                )
+                if proj is None:
+                    continue
+                used, r_at, live, win_tok = proj
+                if key == "five_hour":
+                    summary.limit_5h_pct = used
+                    summary.avail_5h_pct = max(0.0, 100.0 - used)
+                    summary.limit_5h_is_live = live
+                    summary.limit_5h_resets_at = r_at
+                    summary.window_5h_tokens = win_tok
+                    base_5h_ts = fetched_ts
+                else:
+                    summary.limit_7d_pct = used
+                    summary.avail_7d_pct = max(0.0, 100.0 - used)
+                    summary.limit_7d_is_live = live
+                    summary.limit_7d_resets_at = r_at
+                    summary.window_7d_tokens = win_tok
+                    base_7d_ts = fetched_ts
 
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
-        self._apply_live_cache_overrides(summary, now_ts)
+        self._apply_live_cache_overrides(
+            summary,
+            now_ts,
+            existing_5h_ts=base_5h_ts,
+            existing_7d_ts=base_7d_ts,
+            events=evs,
+            recurring_7d=True,
+            snap_hour=True,
+        )
         self._apply_custom_limits(summary)
         return summary
 
@@ -885,7 +974,11 @@ class UsageCollector:
 
                     rl = payload.get("rate_limits")
                     if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
-                        latest_rate_limits = rl
+                        # Remember when this reading was taken (needed for resets_in_seconds
+                        # and for projecting the reading onto `now`).
+                        rl_ts = _parse_iso_timestamp(obj.get("timestamp"))
+                        latest_rate_limits = dict(rl)
+                        latest_rate_limits["_ts"] = rl_ts if rl_ts is not None else 0.0
 
                     info = payload.get("info")
                     if not isinstance(info, dict):
@@ -961,8 +1054,7 @@ class UsageCollector:
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
         latest_rl: tuple[float, dict[str, Any]] | None = None
-        all_5h_events: list[tuple[float, int]] = []
-        all_7d_events: list[tuple[float, int]] = []
+        all_events: list[tuple[float, int]] = []
 
         for path in rollout_files:
             valid_keys.add(str(path))
@@ -971,21 +1063,22 @@ class UsageCollector:
                 seen_thread_ids.add(tid)
             events, rl = self._parse_codex_rollout(path)
             if rl is not None:
-                try:
-                    mtime = path.stat().st_mtime
-                except OSError:
-                    mtime = 0.0
-                if latest_rl is None or mtime > latest_rl[0]:
-                    latest_rl = (mtime, rl)
+                rl_read_ts = float(rl.get("_ts") or 0.0)
+                if rl_read_ts <= 0.0:
+                    try:
+                        rl_read_ts = path.stat().st_mtime
+                    except OSError:
+                        rl_read_ts = 0.0
+                if latest_rl is None or rl_read_ts > latest_rl[0]:
+                    latest_rl = (rl_read_ts, rl)
 
             file_matched = False
             for ev in events:
+                all_events.append((ev.timestamp, ev.total_tokens))
                 if ev.timestamp >= cutoff_5h:
                     summary.window_5h_tokens += ev.total_tokens
-                    all_5h_events.append((ev.timestamp, ev.total_tokens))
                 if ev.timestamp >= cutoff_7d:
                     summary.window_7d_tokens += ev.total_tokens
-                    all_7d_events.append((ev.timestamp, ev.total_tokens))
                 if ev.timestamp >= cutoff_hist:
                     dk = _day_key(ev.timestamp)
                     summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + ev.total_tokens
@@ -1053,53 +1146,58 @@ class UsageCollector:
 
         now_ts = time.time()
         rl_ts = latest_rl[0] if latest_rl is not None else 0.0
-        expired_r5: float | None = None
-        expired_r7: float | None = None
+        base_5h_ts = 0.0
+        base_7d_ts = 0.0
+
+        def _rl_reset(win: dict[str, Any]) -> float | None:
+            r_at = _parse_iso_timestamp(win.get("resets_at"))
+            if r_at is None and win.get("resets_in_seconds") is not None and rl_ts > 0.0:
+                try:
+                    r_at = rl_ts + float(win["resets_in_seconds"])
+                except (TypeError, ValueError):
+                    r_at = None
+            return r_at
 
         if latest_rl is not None:
             rl_data = latest_rl[1]
             summary.tier = detect_openai_tier(self.home, rl_data)
-            primary = rl_data.get("primary")
-            if isinstance(primary, dict) and primary.get("used_percent") is not None:
-                r5 = _parse_iso_timestamp(primary.get("resets_at"))
-                if r5 is None or r5 > now_ts:
-                    used5 = max(0.0, min(100.0, float(primary["used_percent"])))
-                    summary.limit_5h_pct = used5
-                    summary.avail_5h_pct = max(0.0, 100.0 - used5)
-                    summary.limit_5h_is_live = True
-                    summary.limit_5h_resets_at = r5
+            for key, win_secs in (("primary", 5 * 3600), ("secondary", 7 * 86400)):
+                win = rl_data.get(key)
+                if not isinstance(win, dict) or win.get("used_percent") is None:
+                    continue
+                try:
+                    used_raw = float(win["used_percent"])
+                    win_secs = int(float(win.get("window_minutes") or 0) * 60) or win_secs
+                except (TypeError, ValueError):
+                    continue
+                proj = _project_quota_reading(
+                    all_events, win_secs, now_ts, rl_ts, used_raw, _rl_reset(win)
+                )
+                if proj is None:
+                    continue
+                used, r_at, live, win_tok = proj
+                if key == "primary":
+                    summary.limit_5h_pct = used
+                    summary.avail_5h_pct = max(0.0, 100.0 - used)
+                    summary.limit_5h_is_live = live
+                    summary.limit_5h_resets_at = r_at
+                    summary.window_5h_tokens = win_tok
+                    base_5h_ts = rl_ts
                 else:
-                    expired_r5 = r5
-            secondary = rl_data.get("secondary")
-            if isinstance(secondary, dict) and secondary.get("used_percent") is not None:
-                r7 = _parse_iso_timestamp(secondary.get("resets_at"))
-                if r7 is None or r7 > now_ts:
-                    used7 = max(0.0, min(100.0, float(secondary["used_percent"])))
-                    summary.limit_7d_pct = used7
-                    summary.avail_7d_pct = max(0.0, 100.0 - used7)
-                    summary.limit_7d_is_live = True
-                    summary.limit_7d_resets_at = r7
-                else:
-                    expired_r7 = r7
+                    summary.limit_7d_pct = used
+                    summary.avail_7d_pct = max(0.0, 100.0 - used)
+                    summary.limit_7d_is_live = live
+                    summary.limit_7d_resets_at = r_at
+                    summary.window_7d_tokens = win_tok
+                    base_7d_ts = rl_ts
 
-        # Also check if Orca recorded a recently expired 5h/7d reset boundary
-        orca_codex = self._read_orca_quota_cache().get("codex", {})
-        if orca_codex.get("5h") and orca_codex["5h"][2] and orca_codex["5h"][2] <= now_ts:
-            r5_o = orca_codex["5h"][2]
-            if expired_r5 is None or r5_o > expired_r5:
-                expired_r5 = r5_o
-        if orca_codex.get("7d") and orca_codex["7d"][2] and orca_codex["7d"][2] <= now_ts:
-            r7_o = orca_codex["7d"][2]
-            if expired_r7 is None or r7_o > expired_r7:
-                expired_r7 = r7_o
-
-        # Exclude pre-reset tokens once a 5h/7d block has expired
-        if expired_r5 is not None and not summary.limit_5h_is_live:
-            summary.window_5h_tokens = sum(tok for ts, tok in all_5h_events if ts >= expired_r5)
-        if expired_r7 is not None and not summary.limit_7d_is_live:
-            summary.window_7d_tokens = sum(tok for ts, tok in all_7d_events if ts >= expired_r7)
-
-        self._apply_live_cache_overrides(summary, now_ts, existing_5h_ts=rl_ts, existing_7d_ts=rl_ts)
+        self._apply_live_cache_overrides(
+            summary,
+            now_ts,
+            existing_5h_ts=base_5h_ts,
+            existing_7d_ts=base_7d_ts,
+            events=all_events,
+        )
         # If 5h/7d window already reset and no tokens were used since, show 100% left cleanly
         if summary.avail_5h_pct is None and summary.window_5h_tokens == 0:
             summary.limit_5h_pct = 0.0
@@ -1303,7 +1401,9 @@ class UsageCollector:
         summary.limit_7d_resets_at = b7_end
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
-        self._apply_live_cache_overrides(summary, now_ts)
+        self._apply_live_cache_overrides(
+            summary, now_ts, events=[(e.timestamp, e.total_tokens) for e in all_events]
+        )
         self._apply_custom_limits(summary)
         return summary
 
