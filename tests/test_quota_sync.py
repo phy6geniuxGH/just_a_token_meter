@@ -171,6 +171,137 @@ class TestQuotaSyncRegression(unittest.TestCase):
         self.assertLess(s.window_5h_tokens, 3_000_000)
         self.assertGreater(s.avail_5h_pct or 0.0, 95.0)
 
+    def _claude_event(self, ts: float, msg_id: str, cache_read: int) -> dict:
+        return {
+            "timestamp": ts,
+            "message": {
+                "id": msg_id,
+                "model": "claude-opus-4",
+                "usage": {"input_tokens": 0, "cache_read_input_tokens": cache_read, "output_tokens": 0},
+            },
+        }
+
+    def _write_claude_json(self, fetched_ts: float, five: tuple | None, seven: tuple | None) -> None:
+        util: dict = {}
+        if five is not None:
+            util["five_hour"] = {"utilization": five[0], "resets_at": five[1]}
+        if seven is not None:
+            util["seven_day"] = {"utilization": seven[0], "resets_at": seven[1]}
+        self._write_json(
+            ".claude.json",
+            {"cachedUsageUtilization": {"fetchedAtMs": int(fetched_ts * 1000), "utilization": util}},
+        )
+
+    def test_claude_weekly_rolls_forward_with_calibrated_cap_after_server_reset(self) -> None:
+        # Screenshot bug: ~/.claude.json still holds LAST week's reading (reset already passed),
+        # so the widget fell back to tokens / 700M default cap (557.72M -> ~20% left) while the
+        # real dashboard said 8% used. Expect a calibrated rollover estimate instead.
+        now = time.time()
+        r_old = now - 2 * 86400
+        fetched = r_old - 3600
+        self._write_jsonl(
+            ".claude/projects/demo/session.jsonl",
+            [
+                self._claude_event(r_old - 3 * 86400, "a", 600_000_000),  # old week: 600M == 60%
+                self._claude_event(now - 86400, "b", 80_000_000),  # new week so far
+            ],
+        )
+        self._write_claude_json(fetched, None, (60.0, r_old))
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            s = collector.collect_claude(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
+        # cap calibrated = 600M / 0.60 = 1000M -> 80M = 8% used -> 92% left
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 92.0, places=1)
+        self.assertFalse(s.limit_7d_is_live)
+        self.assertAlmostEqual(s.limit_7d_resets_at or 0.0, r_old + 7 * 86400, places=0)
+        self.assertEqual(s.window_7d_tokens, 80_000_000)
+
+    def test_claude_stale_reading_uses_calibrated_delta_not_default_cap(self) -> None:
+        now = time.time()
+        r7 = now + 5 * 86400
+        fetched = now - 3600
+        self._write_jsonl(
+            ".claude/projects/demo/session.jsonl",
+            [
+                self._claude_event(now - 86400, "a", 100_000_000),  # before fetch, 10% used
+                self._claude_event(now - 600, "b", 50_000_000),  # after fetch
+            ],
+        )
+        self._write_claude_json(fetched, None, (10.0, r7))
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            s = collector.collect_claude(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
+        # cap = 100M / 0.10 = 1000M -> 10% + 5% = 15% used -> 85% left
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 85.0, places=1)
+        self.assertFalse(s.limit_7d_is_live)
+
+    def test_claude_expired_5h_with_no_new_tokens_shows_full(self) -> None:
+        now = time.time()
+        self._write_jsonl(
+            ".claude/projects/demo/session.jsonl",
+            [self._claude_event(now - 4 * 3600, "a", 20_000_000)],
+        )
+        self._write_claude_json(now - 3 * 3600, (40.0, now - 600), (8.0, now + 5 * 86400))
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            s = collector.collect_claude(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
+        self.assertEqual(s.avail_5h_pct, 100.0)
+        self.assertTrue(s.limit_5h_is_live)
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 92.0, places=1)
+        self.assertTrue(s.limit_7d_is_live)
+
+    def test_older_orca_reading_does_not_override_fresher_claude_json(self) -> None:
+        now = time.time()
+        self._write_jsonl(
+            ".claude/projects/demo/session.jsonl",
+            [self._claude_event(now - 86400, "a", 80_000_000)],
+        )
+        self._write_claude_json(now - 300, None, (8.0, now + 5 * 86400))
+        orca_path = self._write_json(
+            "orca/orca-usage-readings.json",
+            {
+                "version": 1,
+                "series": {
+                    "local|claude|abc|weekly": {
+                        "windowMinutes": 10080,
+                        "points": [[now - 4 * 3600, 80.0, now + 5 * 86400]],
+                    },
+                },
+            },
+        )
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=orca_path):
+            s = collector.collect_claude(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 92.0, places=1)
+
+    def test_codex_resets_in_seconds_expires_old_reading(self) -> None:
+        now = time.time()
+        rl_ts = now - 6 * 3600
+        self._write_jsonl(
+            ".codex/sessions/rollout-11111111-2222-3333-4444-666666666666.jsonl",
+            [
+                {
+                    "type": "event_msg",
+                    "timestamp": rl_ts,
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "primary": {"used_percent": 70.0, "window_minutes": 300, "resets_in_seconds": 3600},
+                            "secondary": {"used_percent": 20.0, "window_minutes": 10080, "resets_in_seconds": 4 * 86400},
+                        },
+                        "info": {"total_token_usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}},
+                    },
+                }
+            ],
+        )
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            s = collector.collect_codex(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
+        # 5h reset happened 5h ago with no use since -> 100% left; weekly still current -> 80% left
+        self.assertEqual(s.avail_5h_pct, 100.0)
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 80.0, places=1)
+        self.assertTrue(s.limit_7d_is_live)
+
     def test_quota_status_messages_and_version_comparison(self) -> None:
         self.assertEqual(
             token_meter.compute_quota_status_message([("Claude", 95.0), ("OpenAI", 92.0)]),
