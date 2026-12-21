@@ -34,6 +34,7 @@ just_a_token_meter/
 ├── TokenMeter.desktop           # Linux desktop entry
 ├── create_desktop_shortcut.ps1  # Windows Desktop / Startup shortcut generator
 ├── rust/
+│   ├── build.rs                 # Embeds assets/token_meter.ico into the Windows .exe
 │   ├── Cargo.toml               # Native Rust manifest (eframe 0.31, rusqlite 0.32, chrono, walkdir, dirs)
 │   └── src/
 │       ├── main.rs              # Native Rust egui widget (full feature parity)
@@ -117,7 +118,7 @@ Main frameless, always-on-top `tk.Tk` desktop widget (`TokenMeterApp`):
 - **Header Refresh (`↻`, `manual_refresh`):** One click re-reads local logs and runs the live CLI sync (`agy`), even when Auto Live CLI Sync is off. Stages: idle, `sync`, `fetch`, `done`. The button spins (`◐ ◓ ◑ ◒`, at least 0.6 s) and gives up after 30 s; its tooltip then shows `Updated HH:MM:SS` and which providers synced (`format_manual_refresh_result`). The right-click menu and the tray **Refresh Now** do the same.
 - **Rounded Panels (`panels.py`):** Provider cards, Limits sub-cards, Daily Usage and Activity use `RoundedPanelBg` (radius 8 px, 2 px border; sub-panels 6 px, 1 px). Tk canvas has no anti-aliasing on Windows, so corners are cached images with 4x supersampled coverage and straight edges are crisp rectangles. The panel canvas covers the frame padding, so borders line up and hover tints recolor fill and border together.
 - **Edge Snap & Auto-Hide (Settings (⚙) → Edge Auto-Hide Peek, off by default):** When a drag ends within 24 px of a work-area edge (the monitor minus the taskbar), the widget docks to the nearest edge (`dock_edge_for`; ties prefer left/right). After the pointer leaves for 650 ms it hides: left and right docks slide off screen, top and bottom docks collapse to a 14 px strip (`peek_geometry`), so the bottom strip sits just above the taskbar. Hovering the strip restores the full window.
-- **App Icon:** `apply_app_icon` sets `assets/token_meter.ico` (Windows) or `.png` (other systems) on the window and taskbar; `tray.py` loads the same `.ico`; `create_desktop_shortcut.ps1` uses it for the shortcut (re-run the script after updating).
+- **App Icon:** `apply_app_icon` sets `assets/token_meter.ico` (Windows) or `.png` (other systems) on the window and taskbar; `tray.py` loads the same `.ico`; `create_desktop_shortcut.ps1` uses it for the shortcut (re-run the script after updating). The Rust build embeds the same `.ico` into `TokenMeter-Windows.exe` as its resource icon (`rust/build.rs` with the `winresource` build dependency), so Explorer and pinned shortcuts show it too.
 
 ### 4.2 `charts.py`
 - **`DailyStackedBarCard`:** Daily token distribution across providers with `3D | 5D | 7D | 2W | 1M | 3M` ranges, `Bar | Area` toggle (5-band faded area fill + dashed provider lines), clickable day selector (`▲`), and cached non-flickering clickable provider icon filter pills (default `All`).
