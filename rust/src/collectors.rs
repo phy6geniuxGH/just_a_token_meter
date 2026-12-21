@@ -1779,6 +1779,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
+                kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 log_warning(&format!("{:?} did not finish within {:?} and was stopped", cmd_name, timeout));
@@ -1790,10 +1791,45 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
     status.filter(|st| st.success()).map(|_| out)
 }
 
+/// Ends a process and its children (Windows: taskkill /T, itself started without a window).
+fn kill_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut tk = Command::new("taskkill");
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000);
+        let _ = tk.status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = pid;
+}
+
+/// Auto CLI sync runs at most this often...
+pub const CLI_SYNC_MIN_SECS: i64 = 300;
+/// ...and only when Gemini was used since the last sync, or once this much time has passed.
+pub const CLI_SYNC_MAX_SECS: i64 = 900;
+
+/// Shared rule (Python & Rust `should_auto_sync_cli`) for the automatic agy sync.
+pub fn should_auto_sync_cli(now_ts: i64, last_sync_ts: i64, gemini_last_activity: Option<i64>) -> bool {
+    if last_sync_ts <= 0 {
+        return true;
+    }
+    let age = now_ts - last_sync_ts;
+    if age >= CLI_SYNC_MAX_SECS {
+        return true;
+    }
+    age >= CLI_SYNC_MIN_SECS && gemini_last_activity.is_some_and(|t| t > last_sync_ts)
+}
+
 pub fn sync_live_cli_quotas() -> LiveQuotaMap {
     let mut out: LiveQuotaMap = HashMap::new();
     let mut cmd = Command::new("agy");
-    cmd.args(["usage", "--json"]);
+    // --no-server: use an embedded language server. Without it agy relaunches itself to start a
+    // shared server, and that child opens a visible console window on Windows.
+    cmd.args(["--no-server", "usage", "--json"]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1985,7 +2021,7 @@ pub fn collect_all_at(
 
 #[cfg(test)]
 mod quota_projection_tests {
-    use super::{calibrate_cap, project_quota_reading};
+    use super::{calibrate_cap, project_quota_reading, should_auto_sync_cli};
 
     const H: i64 = 3600;
     const D: i64 = 86400;
@@ -2098,6 +2134,18 @@ mod quota_projection_tests {
         let old = project_quota_reading(&[], 5 * H, now, now - 5400, Some(2.0), Some(now + H), 0.0, false, false).unwrap();
         assert_eq!(old.0, 2.0);
         assert!(!old.2, "a 90-minute-old reading keeps its value but is not live");
+    }
+
+    #[test]
+    fn auto_cli_sync_rule() {
+        let now = 1_800_000_000i64;
+        // Same table as Python TestCliSyncRule.
+        assert!(should_auto_sync_cli(now, 0, None)); // never synced
+        assert!(!should_auto_sync_cli(now, now - 200, Some(now - 10))); // under 5 min
+        assert!(should_auto_sync_cli(now, now - 400, Some(now - 10))); // Gemini used since
+        assert!(!should_auto_sync_cli(now, now - 400, Some(now - 500))); // idle since
+        assert!(!should_auto_sync_cli(now, now - 400, None));
+        assert!(should_auto_sync_cli(now, now - 900, None)); // 15 min cap
     }
 
     #[test]

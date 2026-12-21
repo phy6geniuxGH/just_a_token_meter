@@ -612,5 +612,42 @@ class TestCalibrationGuards(unittest.TestCase):
         self.assertNotEqual(s.avail_5h_pct, 70.0)
 
 
+class TestCliSyncRule(unittest.TestCase):
+    """Same table as Rust `auto_cli_sync_rule`."""
+
+    def test_rule_table(self) -> None:
+        now = 1_800_000_000.0
+        f = collectors.should_auto_sync_cli
+        self.assertTrue(f(now, 0.0, None))  # never synced
+        self.assertFalse(f(now, now - 200, now - 10))  # under 5 min
+        self.assertTrue(f(now, now - 400, now - 10))  # Gemini used since
+        self.assertFalse(f(now, now - 400, now - 500))  # idle since
+        self.assertFalse(f(now, now - 400, None))
+        self.assertTrue(f(now, now - 900, None))  # 15 min cap
+
+    def test_agy_runs_without_shared_server(self) -> None:
+        out = json.dumps(
+            {"command": {"data": {"groups": [{"buckets": [
+                {"id": "gemini-weekly", "remaining_fraction": 0.25, "reset_time": "2027-01-20T08:00:00Z"}
+            ]}]}}}
+        )
+        done = collectors.subprocess.CompletedProcess([], 0, out, None)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            collectors.shutil, "which", return_value="agy"
+        ), mock.patch.object(collectors, "_run_hidden", return_value=done) as run:
+            c = collectors.UsageCollector(home=pathlib.Path(tmp))
+            self.assertEqual(c.sync_live_cli_quotas(), {"gemini": True})
+        self.assertEqual(run.call_args.args[0], ["agy", "--no-server", "usage", "--json"])
+        self.assertAlmostEqual(c._live_cli_quotas["gemini"]["7d"][1], 75.0)
+
+    def test_timeout_returns_none(self) -> None:
+        import sys
+
+        r = collectors._run_hidden([sys.executable, "-c", "import time; time.sleep(5)"], 0.3)
+        self.assertIsNone(r)
+        r = collectors._run_hidden([sys.executable, "-c", "print('hi')"], 5)
+        self.assertEqual(r.stdout.strip(), "hi")
+
+
 if __name__ == "__main__":
     unittest.main()

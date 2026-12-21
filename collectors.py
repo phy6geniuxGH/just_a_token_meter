@@ -390,6 +390,60 @@ MAX_PROJECTED_RISE_PCT = 25.0  # without a fresh reading, estimates rise at most
 # mean "nothing changed".
 LIVE_MAX_AGE_SECS = 600
 
+# Opt-in CLI sync (agy). Auto sync runs at most every CLI_SYNC_MIN_SECS, and only when Gemini was
+# used since the last sync, or once CLI_SYNC_MAX_SECS have passed (Orca covers the gap).
+CLI_SYNC_MIN_SECS = 300
+CLI_SYNC_MAX_SECS = 900
+CLI_TIMEOUT_SECS = 15
+
+
+def should_auto_sync_cli(now_ts: float, last_sync_ts: float, gemini_last_activity: float | None) -> bool:
+    """Shared rule (Python & Rust `should_auto_sync_cli`) for the automatic agy sync."""
+    if last_sync_ts <= 0:
+        return True
+    age = now_ts - last_sync_ts
+    if age >= CLI_SYNC_MAX_SECS:
+        return True
+    return age >= CLI_SYNC_MIN_SECS and gemini_last_activity is not None and gemini_last_activity > last_sync_ts
+
+
+def _run_hidden(args: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
+    """Runs a CLI without a console window; on timeout ends it and every process it started."""
+    kwargs: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL, "text": True}
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.Popen(args, **kwargs)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc.pid)
+        proc.kill()
+        proc.communicate()
+        log.warning("%s did not finish within %ss and was stopped", os.path.basename(args[0]), timeout)
+        return None
+    return subprocess.CompletedProcess(args, proc.returncode, out, None)
+
+
+def _kill_tree(pid: int) -> None:
+    """Ends a process and its children (Windows: taskkill /T, itself started without a window)."""
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            timeout=5,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
 
 def _calibrate_cap(
     events: list[tuple[float, int]],
@@ -659,18 +713,11 @@ class UsageCollector:
         agy_bin = shutil.which("agy")
         if agy_bin:
             try:
-                kwargs: dict[str, Any] = {
-                    "capture_output": True,
-                    "text": True,
-                    "timeout": 15,
-                }
-                if sys.platform == "win32":
-                    si = subprocess.STARTUPINFO()
-                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                    si.wShowWindow = 0  # SW_HIDE
-                    kwargs["startupinfo"] = si
-                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                proc = subprocess.run([agy_bin, "usage", "--json"], **kwargs)
+                # --no-server: use an embedded language server. Without it agy relaunches itself to
+                # start a shared server, and that child opens a visible console window on Windows.
+                proc = _run_hidden([agy_bin, "--no-server", "usage", "--json"], CLI_TIMEOUT_SECS)
+                if proc is None:
+                    return synced
                 if proc.returncode == 0 and proc.stdout.strip():
                     data = json.loads(proc.stdout)
                     groups = (
