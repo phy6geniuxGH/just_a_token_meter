@@ -47,7 +47,12 @@ No terminal, PowerShell, or scripts needed:
   6. **Backgrounds** — 5 animated scenic backdrops (*Galactic*, *Jellyfish*, *Blue Sky*, *Bubbles*, *Day-to-Night*)
   - Plus **Colorblind-Safe Palette** (Okabe-Ito high-contrast colors)
 - **Live animated header:** Responsive usage gauge dial (tracks peak 5h load) and a moving, blinking eye for the `O` in `TOKEN METER`
-- **All-sides & all-corners dynamic resizing**, scrollable viewport (never overlaps taskbar), hover tooltips, compact 1-row pill mode (`Esc`), opacity cycle (`◐`), always-on-top (`PIN`), and anchored **`CAP▾`** budget editor
+- **Rounded dashboard panels:** provider cards, Limits sub-cards, Daily Usage and Activity share one rounded, anti-aliased panel style with aligned borders (no offset on hover, no dotted edges in Classic view)
+- **Header refresh (`↻`):** re-reads local logs and runs a live CLI sync, with a spinner while it works and an "Updated HH:MM:SS" tooltip (also in the right-click menu and the tray as **Refresh Now**)
+- **Edge snap & auto-hide on all four edges:** with **Edge Auto-Hide Peek** on (in **Settings (⚙)**), drag the widget to any screen edge. Left and right slide out of view; top and bottom collapse to a thin strip, and the bottom strip sits just above the taskbar. Hover the strip to bring it back
+- **Opt-in Claude usage poll (off by default, online):** keeps the Claude 5h and weekly bars in line with claude.ai while Claude Code is idle, by asking Anthropic's usage endpoint at most every 5 minutes with Claude Code's own sign-in (**Settings (⚙)**)
+- **Token Meter app icon** for the desktop shortcut, window, taskbar and tray (Python and Rust)
+- **All-sides & all-corners dynamic resizing**, scrollable viewport (never overlaps taskbar), hover tooltips, compact 1-row pill mode (`Esc`), opacity cycle (`◐`), always-on-top (`PIN`), and **Settings (⚙)** for token caps, bar display, dashboard look, live CLI sync and update checks
 
 ---
 
@@ -65,7 +70,8 @@ python token_meter.py
 # Or launch silently (no console window)
 wscript.exe launch_widget.vbs
 
-# Optional: create a Desktop shortcut (add -Startup to auto-start on login)
+# Optional: create a Desktop shortcut with the Token Meter icon (add -Startup to auto-start on login).
+# Re-run it after updating to pick up the new icon.
 powershell -ExecutionPolicy Bypass -File create_desktop_shortcut.ps1
 ```
 
@@ -116,9 +122,16 @@ The standalone native binary is output to `rust/target/release/token-meter` (`to
 token_meter/
 ├── token_meter.py              # Cross-platform Python desktop widget UI
 ├── collectors.py               # Auto-detecting local CLI log collectors
+├── status_logic.py             # Pure UI decisions (status text, edge snap, refresh text), testable without Tk
 ├── charts.py                   # Daily Bar/Area chart & GitHub-style heatmap
+├── panels.py                   # Anti-aliased rounded panel backgrounds
+├── tray.py                     # Windows system tray icon
 ├── icons.py                    # Shared vector provider logos
-├── themes.py                   # 5-mode theme engine + Okabe-Ito colorblind palette
+├── themes.py                   # 6-mode theme engine + Okabe-Ito colorblind palette
+├── backgrounds.py              # Animated scenic backdrops
+├── assets/                     # token_meter.ico / token_meter.png app icon, demo.gif
+├── tools/make_icon.py          # Regenerates the app icon (standard library only)
+├── tests/                      # Python tests + Python/Rust parity fixtures
 ├── launch_widget.vbs           # Silent Windows launcher
 ├── launch.sh                   # Background Linux / macOS launcher
 ├── create_desktop_shortcut.ps1 # Windows Desktop / Startup shortcut creator
@@ -134,8 +147,8 @@ token_meter/
 
 ## Privacy & Safety Guarantee (100% Local, Zero Data Extraction)
 
-- **100% local & offline by default:** Token Meter does **not** extract personal information and does **not** send any data, telemetry, analytics, or logs anywhere. By default it makes zero network calls — reading only local CLI session logs and non-secret quota caches (Codex, Claude, and Orca if installed). An optional, **opt-in** *Live CLI Sync* toggle in `CAP▾` (OFF by default) lets you run your own locally installed `agy usage --json` CLI when you want live quota sync on machines without Orca.
-- **No secrets touched:** API keys, OAuth tokens, prompt contents, and personal messages are never read, stored, or transmitted. Only non-secret token counters, timestamps, model names, and optional subscription tier labels (`Pro` / `Plus`) are read locally in read-only mode.
+- **100% local & offline by default:** Token Meter does **not** extract personal information and does **not** send any data, telemetry, analytics, or logs anywhere. By default it makes zero network calls — reading only local CLI session logs and non-secret quota caches (Codex, Claude, and Orca if installed). An optional, **opt-in** *Live CLI Sync* toggle in **Settings (⚙)** (OFF by default) lets you run your own locally installed `agy --no-server usage --json` CLI when you want live quota sync on machines without Orca. Clicking the header `↻` button runs that same local CLI once, as an explicit action. The opt-in **Claude usage poll** (also OFF by default) is the only feature that goes online with a credential: it reads Claude Code's sign-in token and sends it only to `api.anthropic.com`.
+- **No secrets touched:** API keys, OAuth tokens, prompt contents, and personal messages are never read, stored, or transmitted. The one opt-in exception is the Claude usage poll above, which reads Claude Code's OAuth token in memory to call Anthropic's own usage endpoint and never stores or logs it. Only non-secret token counters, timestamps, model names, and optional subscription tier labels (`Pro` / `Plus`) are read locally in read-only mode.
 - **Clean & transparent:** The entire Python and Rust source code is open and readable so you can verify everything yourself. Local preferences (window position, width, hidden providers, theme, custom token budgets) are stored only on your own machine in `config.json` (excluded from Git).
 
 ---
