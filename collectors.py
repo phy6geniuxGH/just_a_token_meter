@@ -220,10 +220,13 @@ class AgentSummary:
     avail_5h_pct: float | None = None
     limit_5h_is_live: bool = False
     limit_5h_resets_at: float | None = None
+    # When the server reading behind a bar was taken (0 = unknown); shown when the bar is not live.
+    limit_5h_as_of: float = 0.0
     limit_7d_pct: float | None = None
     avail_7d_pct: float | None = None
     limit_7d_is_live: bool = False
     limit_7d_resets_at: float | None = None
+    limit_7d_as_of: float = 0.0
     # Ordered model family -> tokens in selected timeframe
     model_usage: dict[str, int] = field(default_factory=dict)
     # Local date ("YYYY-MM-DD") -> total tokens (for stacked bar chart & 3-month heatmap)
@@ -382,6 +385,10 @@ CALIB_MIN_TOKENS = 1_000_000  # minimum local tokens inside the window at the re
 CAP_FLOOR_FRACTION = 0.25  # calibrated capacity never drops below 25% of the default cap
 CALIB_MAX_AGE_SECS = 7 * 86400  # a stored calibration is reused for at most one week
 MAX_PROJECTED_RISE_PCT = 25.0  # without a fresh reading, estimates rise at most 25 points
+# A server reading counts as live only while it is this fresh. Quotas are shared with surfaces that
+# leave no local logs (claude.ai, desktop and cloud sessions), so "no local tokens since" does not
+# mean "nothing changed".
+LIVE_MAX_AGE_SECS = 600
 
 
 def _calibrate_cap(
@@ -451,12 +458,14 @@ def _project_quota_reading(
     - Reading's window already reset (provider not re-polled yet) -> roll into the next window and
       estimate from tokens used since the reset (0 tokens -> 0% used, still an estimate).
     - A reading with an unknown time (`rec_ts <= 0`) is never shown as live.
+    - A reading older than LIVE_MAX_AGE_SECS is never shown as live (value kept, marked estimate).
     - Estimates rise at most MAX_PROJECTED_RISE_PCT above the server value (0 after a reset).
     """
     if used_pct is None:
         return None
     used_pct = max(0.0, min(100.0, float(used_pct)))
     exact_time = rec_ts > 0.0
+    fresh = exact_time and now_ts - rec_ts < LIVE_MAX_AGE_SECS
 
     if resets_at is None:
         # No reset boundary known: trust the reading for at most one window length.
@@ -465,7 +474,7 @@ def _project_quota_reading(
         delta = sum(t for ts, t in events if ts > rec_ts)
         win_tok = sum(t for ts, t in events if ts >= rec_ts - window_secs)
         if delta == 0 or now_ts - rec_ts < 120:
-            return used_pct, None, True, win_tok
+            return used_pct, None, fresh, win_tok
         if cap > 0.0:
             return _bounded_estimate(used_pct + delta / cap * 100.0, used_pct), None, False, win_tok
         return used_pct, None, False, win_tok
@@ -475,7 +484,7 @@ def _project_quota_reading(
         win_tok = sum(t for ts, t in events if ts >= old_start)
         delta = sum(t for ts, t in events if ts >= old_start and exact_time and ts > rec_ts)
         if delta == 0 or (exact_time and now_ts - rec_ts < 120):
-            return used_pct, resets_at, exact_time, win_tok
+            return used_pct, resets_at, fresh, win_tok
         if cap <= 0.0:
             return used_pct, resets_at, False, win_tok
         return _bounded_estimate(used_pct + delta / cap * 100.0, used_pct), resets_at, False, win_tok
@@ -755,6 +764,7 @@ class UsageCollector:
                 summary.limit_5h_pct = used
                 summary.avail_5h_pct = max(0.0, 100.0 - used)
                 summary.limit_5h_is_live = live
+                summary.limit_5h_as_of = rec_ts
                 summary.limit_5h_resets_at = r_at
                 if evs:
                     summary.window_5h_tokens = win_tok
@@ -762,6 +772,7 @@ class UsageCollector:
                 summary.limit_7d_pct = used
                 summary.avail_7d_pct = max(0.0, 100.0 - used)
                 summary.limit_7d_is_live = live
+                summary.limit_7d_as_of = rec_ts
                 summary.limit_7d_resets_at = r_at
                 if evs:
                     summary.window_7d_tokens = win_tok
@@ -1073,6 +1084,7 @@ class UsageCollector:
                     summary.limit_5h_pct = used
                     summary.avail_5h_pct = max(0.0, 100.0 - used)
                     summary.limit_5h_is_live = live
+                    summary.limit_5h_as_of = fetched_ts if fetched_exact else 0.0
                     summary.limit_5h_resets_at = r_at
                     summary.window_5h_tokens = win_tok
                     base_5h_ts = fetched_ts
@@ -1080,6 +1092,7 @@ class UsageCollector:
                     summary.limit_7d_pct = used
                     summary.avail_7d_pct = max(0.0, 100.0 - used)
                     summary.limit_7d_is_live = live
+                    summary.limit_7d_as_of = fetched_ts if fetched_exact else 0.0
                     summary.limit_7d_resets_at = r_at
                     summary.window_7d_tokens = win_tok
                     base_7d_ts = fetched_ts
@@ -1373,6 +1386,7 @@ class UsageCollector:
                     summary.limit_5h_pct = used
                     summary.avail_5h_pct = max(0.0, 100.0 - used)
                     summary.limit_5h_is_live = live
+                    summary.limit_5h_as_of = rl_ts if rl_exact else 0.0
                     summary.limit_5h_resets_at = r_at
                     summary.window_5h_tokens = win_tok
                     base_5h_ts = rl_ts
@@ -1380,6 +1394,7 @@ class UsageCollector:
                     summary.limit_7d_pct = used
                     summary.avail_7d_pct = max(0.0, 100.0 - used)
                     summary.limit_7d_is_live = live
+                    summary.limit_7d_as_of = rl_ts if rl_exact else 0.0
                     summary.limit_7d_resets_at = r_at
                     summary.window_7d_tokens = win_tok
                     base_7d_ts = rl_ts
@@ -1395,12 +1410,12 @@ class UsageCollector:
         if summary.avail_5h_pct is None and summary.window_5h_tokens == 0:
             summary.limit_5h_pct = 0.0
             summary.avail_5h_pct = 100.0
-            summary.limit_5h_is_live = True
+            summary.limit_5h_is_live = False  # no server reading: an inference, not live
             summary.limit_5h_resets_at = None
         if summary.avail_7d_pct is None and summary.window_7d_tokens == 0:
             summary.limit_7d_pct = 0.0
             summary.avail_7d_pct = 100.0
-            summary.limit_7d_is_live = True
+            summary.limit_7d_is_live = False
             summary.limit_7d_resets_at = None
 
         self._apply_custom_limits(summary)

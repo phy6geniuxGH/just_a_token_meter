@@ -36,6 +36,8 @@ def summarize(s: collectors.AgentSummary) -> dict:
         "live_7d": s.limit_7d_is_live,
         "resets_5h_at": s.limit_5h_resets_at,
         "resets_7d_at": s.limit_7d_resets_at,
+        "as_of_5h": int(s.limit_5h_as_of),
+        "as_of_7d": int(s.limit_7d_as_of),
     }
 
 
