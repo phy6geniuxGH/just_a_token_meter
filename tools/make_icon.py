@@ -112,14 +112,13 @@ def sd_eyebrow(x: float, y: float, cy: float, radius: float, a_left: float, a_ri
     if 0.0 <= u <= 1.0:
         hw = (w_left + (w_right - w_left) * u) / 2.0
         return abs(math.hypot(x, y - cy) - radius) - hw, u
-    # Round caps at each end
-    best = (1e9, 0.0)
-    for a, w, uu in ((a_left, w_left, 0.0), (a_right, w_right, 1.0)):
-        ex, ey = radius * math.cos(a), cy - radius * math.sin(a)
-        d = math.hypot(x - ex, y - ey) - w / 2.0
-        if d < best[0]:
-            best = (d, uu)
-    return best
+    # Round cap on the thin left end, flat (radial) cut on the thick right end
+    lx, ly = radius * math.cos(a_left), cy - radius * math.sin(a_left)
+    d_left = math.hypot(x - lx, y - ly) - w_left / 2.0
+    ca, sa = math.cos(a_right), -math.sin(a_right)
+    r0, r1 = radius - w_right / 2.0, radius + w_right / 2.0
+    d_right = sd_segment(x, y, r0 * ca, cy + r0 * sa, r1 * ca, cy + r1 * sa, 0.0)
+    return (d_left, 0.0) if d_left < d_right else (d_right, 1.0)
 
 
 def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[float, ...], float]], None]:
@@ -132,15 +131,32 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     d_tile = sd_circle(x, y, 122)
     layers.append((_hex(TILE_EDGE), _aa(d_tile, px)))
     layers.append((_hex(BG_TILE), _aa(d_tile + 5, px)))
-    k = 1.45  # design scale of the eye group
-    ex, ey = x / k, y / k - 14.0  # eye centre at (0, 14) in group units
+    k = 1.32  # design scale of the eye group
+    ex, ey = x / k, y / k  # eye centred on the round tile
     gpx = px / k
     c = (EYE_A * EYE_A - EYE_B * EYE_B) / (2.0 * EYE_B)
     r_lens = c + EYE_B
-    d_brow, u = sd_eyebrow(ex, ey, c, r_lens + 15.0, math.radians(155), math.radians(28), 3.0, 17.0)
+    r_brow, a_l, a_r, w_l, w_r = r_lens + 30.0, math.radians(155), math.radians(28), 3.0, 17.0
+    d_brow, u = sd_eyebrow(ex, ey, c, r_brow, a_l, a_r, w_l, w_r)
     col = _ramp(u, [SKY, GREEN, AMBER])
     a = 0.28 + 0.72 * u
     layers.append((col, _aa(d_brow, gpx) * a))
+    # Meter hand: from just outside the eye (keeps the gap) towards the eyebrow at the icon load
+    load = 0.62
+    a_hand = a_l - load * (a_l - a_r)
+    tip_r = r_brow - (w_l + (w_r - w_l) * load) / 2.0 - 3.0
+    tx, ty = tip_r * math.cos(a_hand), c - tip_r * math.sin(a_hand)
+    dist = math.hypot(tx, ty)
+    dx, dy = tx / dist, ty / dist
+    lo, hi = 0.0, dist
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        if sd_lens(mid * dx, mid * dy, EYE_A, EYE_B) < 0:
+            lo = mid
+        else:
+            hi = mid
+    s0 = hi + 4.0
+    layers.append((_hex(WHITE), _aa(sd_segment(ex, ey, s0 * dx, s0 * dy, tx, ty, 3.8), gpx)))
     layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, PUPIL_R + EYE_GAP), gpx)))
     layers.append((_hex(SKY), _aa(sd_circle(ex, ey, PUPIL_R), gpx)))
     return layers, None
