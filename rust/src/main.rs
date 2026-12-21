@@ -22,6 +22,12 @@ const RELEASES_PAGE_URL: &str =
 const ISSUES_CHOOSE_URL: &str =
     "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose";
 
+// Rounded panel geometry (mirrors panels.py)
+const PANEL_RADIUS: u8 = 8; // provider cards, Daily Usage, Activity
+const PANEL_BORDER_W: f32 = 2.0;
+const SUB_PANEL_RADIUS: u8 = 6; // Limits sub-cards inside a provider card
+const SUB_PANEL_BORDER_W: f32 = 1.0;
+
 // Header refresh button (shared rule, mirrors status_logic.py)
 const REFRESH_SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const REFRESH_MIN_SPIN: Duration = Duration::from_millis(600);
@@ -782,8 +788,8 @@ impl TokenMeterApp {
 
         let card_frame = egui::Frame::new()
             .fill(bg_card)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-            .corner_radius(CornerRadius::same(4))
+            .stroke(Stroke::new(PANEL_BORDER_W, Color32::from_rgb(36, 44, 62)))
+            .corner_radius(CornerRadius::same(PANEL_RADIUS))
             .inner_margin(egui::Margin::same(8));
 
         card_frame.show(ui, |ui| {
@@ -1064,8 +1070,8 @@ impl TokenMeterApp {
 
         let card_frame = egui::Frame::new()
             .fill(bg_card)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-            .corner_radius(CornerRadius::same(4))
+            .stroke(Stroke::new(PANEL_BORDER_W, Color32::from_rgb(36, 44, 62)))
+            .corner_radius(CornerRadius::same(PANEL_RADIUS))
             .inner_margin(egui::Margin::same(8));
 
         card_frame.show(ui, |ui| {
@@ -1785,8 +1791,8 @@ impl eframe::App for TokenMeterApp {
                             let pcol = self.provider_color(&s.agent, s.accent_rgb);
                             let card_frame = egui::Frame::new()
                                 .fill(bg_card)
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 44, 62)))
-                                .corner_radius(CornerRadius::same(5))
+                                .stroke(Stroke::new(PANEL_BORDER_W, Color32::from_rgb(36, 44, 62)))
+                                .corner_radius(CornerRadius::same(PANEL_RADIUS))
                                 .inner_margin(egui::Margin::same(6));
                             card_frame.show(&mut cols[i], |ui| {
                                 ui.horizontal(|ui| {
@@ -1957,8 +1963,8 @@ impl eframe::App for TokenMeterApp {
 
                         let card_frame = egui::Frame::new()
                             .fill(bg_card)
-                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(38, 48, 68)))
-                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(PANEL_BORDER_W, Color32::from_rgb(38, 48, 68)))
+                            .corner_radius(CornerRadius::same(PANEL_RADIUS))
                             .inner_margin(egui::Margin::same(8));
 
                         card_frame.show(ui, |ui| {
@@ -2068,8 +2074,8 @@ impl eframe::App for TokenMeterApp {
                                     let sub_bg = blend_color(bg_root, bg_card, 0.35);
                                     egui::Frame::new()
                                         .fill(sub_bg)
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 40, 56)))
-                                        .corner_radius(CornerRadius::same(4))
+                                        .stroke(Stroke::new(SUB_PANEL_BORDER_W, Color32::from_rgb(32, 40, 56)))
+                                        .corner_radius(CornerRadius::same(SUB_PANEL_RADIUS))
                                         .inner_margin(egui::Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -2481,6 +2487,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(TokenMeterApp::new()))),
     )
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+
+    #[test]
+    fn panel_constants_match_python() {
+        assert_eq!((PANEL_RADIUS, PANEL_BORDER_W), (8, 2.0));
+        assert_eq!((SUB_PANEL_RADIUS, SUB_PANEL_BORDER_W), (6, 1.0));
+    }
 }
 
 #[cfg(test)]

@@ -45,6 +45,13 @@ from collectors import (
     should_auto_sync_cli,
 )
 from icons import draw_provider_logo
+from panels import (
+    PANEL_BORDER_W,
+    PANEL_RADIUS,
+    SUB_PANEL_BORDER_W,
+    SUB_PANEL_RADIUS,
+    RoundedPanelBg,
+)
 from status_logic import (  # noqa: F401 - re-exported for compatibility
     _join_names,
     _parse_version_tuple,
@@ -546,12 +553,20 @@ class WindowBarRow(tk.Frame):
         self.limits_frame = tk.Frame(
             self,
             bg=self._sub_bg,
-            highlightthickness=1,
-            highlightbackground=palette.card_border,
+            highlightthickness=0,
             padx=8,
             pady=5,
         )
         self.limits_frame.grid_columnconfigure(1, weight=1)
+        # Rounded sub-card (fill + border drawn behind the children, including the padding)
+        self._lim_panel = RoundedPanelBg(
+            self.limits_frame,
+            self._sub_bg,
+            palette.card_border,
+            self._row_bg,
+            SUB_PANEL_RADIUS,
+            SUB_PANEL_BORDER_W,
+        )
 
         self.lim_left = tk.Frame(self.limits_frame, bg=self._sub_bg, width=96, height=38)
         self.lim_left.grid(row=0, column=0, sticky="nsw", padx=(0, 8))
@@ -651,7 +666,7 @@ class WindowBarRow(tk.Frame):
         else:
             self.val_lbl.config(bg=row_bg, fg=palette.text_primary)
 
-        self.limits_frame.config(bg=self._sub_bg, highlightbackground=palette.card_border)
+        self._lim_panel.set_colors(fill=self._sub_bg, border=palette.card_border, outer=row_bg)
         self.lim_left.config(bg=self._sub_bg)
         self.lim_title_lbl.config(bg=self._sub_bg, fg=palette.text_secondary)
         self.lim_pct_row.config(bg=self._sub_bg)
@@ -671,7 +686,7 @@ class WindowBarRow(tk.Frame):
             self.classic_frame.config(bg=row_bg)
             self.tag_lbl.config(bg=row_bg)
             self.val_lbl.config(bg=row_bg)
-        self.limits_frame.config(highlightbackground=border_col)
+        self._lim_panel.set_colors(border=border_col, outer=row_bg)
 
     def set_flash_color(self, color: str) -> None:
         if not self._is_critical:
@@ -923,41 +938,6 @@ class WindowBarRow(tk.Frame):
         self._redraw()
 
 
-def draw_rounded_card_bg(
-    canvas: tk.Canvas,
-    w: int,
-    h: int,
-    radius: int,
-    fill_col: str,
-    border_col: str,
-    root_bg: str,
-) -> None:
-    """Draws a continuous, unbroken rounded card background & border (reinforced at curved corners)."""
-    if w < 10 or h < 10:
-        return
-    canvas.config(bg=root_bg)
-    canvas.delete("all")
-    r = max(4, min(radius, (w - 4) // 2, (h - 4) // 2))
-    x0, y0, x1, y1 = 1, 1, w - 2, h - 2
-    d = r * 2
-    # Exact circular rounded-rect fill (2 rects + 4 corner discs)
-    canvas.create_rectangle(x0 + r, y0, x1 - r, y1 + 1, fill=fill_col, outline="")
-    canvas.create_rectangle(x0, y0 + r, x1 + 1, y1 - r, fill=fill_col, outline="")
-    canvas.create_oval(x0, y0, x0 + d, y0 + d, fill=fill_col, outline="")
-    canvas.create_oval(x1 - d, y0, x1, y0 + d, fill=fill_col, outline="")
-    canvas.create_oval(x0, y1 - d, x0 + d, y1, fill=fill_col, outline="")
-    canvas.create_oval(x1 - d, y1 - d, x1, y1, fill=fill_col, outline="")
-    # Continuous unbroken border: crisp 1.2px straight sides + reinforced 1.8px rounded corner arcs
-    canvas.create_line(x0 + r, y0, x1 - r, y0, fill=border_col, width=1.2)
-    canvas.create_line(x0 + r, y1, x1 - r, y1, fill=border_col, width=1.2)
-    canvas.create_line(x0, y0 + r, x0, y1 - r, fill=border_col, width=1.2)
-    canvas.create_line(x1, y0 + r, x1, y1 - r, fill=border_col, width=1.2)
-    canvas.create_arc(x0, y0, x0 + d, y0 + d, start=90, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x1 - d, y0, x1, y0 + d, start=0, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x0, y1 - d, x0 + d, y1, start=180, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x1 - d, y1 - d, x1, y1, start=270, extent=90, style="arc", outline=border_col, width=1.8)
-
-
 def draw_bug_icon(canvas: tk.Canvas, fg: str, bg: str) -> None:
     """Draws a bold, unmistakable 16x16 vector bug icon for the top-bar Report Bug / Feedback button."""
     canvas.config(bg=bg)
@@ -1021,11 +1001,11 @@ class AgentCard(tk.Frame):
         self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
         self._is_refreshed: bool = False
 
-        # Continuous unbroken rounded card background & border canvas behind all children
-        self._bg_canvas = tk.Canvas(self, bg=palette.bg_root, highlightthickness=0, bd=0)
-        self._bg_canvas.place(x=0, y=0, relwidth=1.0, relheight=1.0)
-        tk.Widget.lower(self._bg_canvas)
-        self._bg_canvas.bind("<Configure>", self._on_bg_configure)
+        # Continuous rounded card background & border behind all children (covers the padding too)
+        self._panel = RoundedPanelBg(
+            self, palette.bg_card, palette.card_border, palette.bg_root, PANEL_RADIUS, PANEL_BORDER_W
+        )
+        self._bg_canvas = self._panel.canvas
 
         # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
         self.top_row = tk.Frame(self, bg=palette.bg_card)
@@ -1159,26 +1139,10 @@ class AgentCard(tk.Frame):
 
         self._bind_interactive_tree(self)
 
-    def _on_bg_configure(self, event: tk.Event[Any]) -> None:
-        draw_rounded_card_bg(
-            self._bg_canvas,
-            event.width,
-            event.height,
-            8,
-            self._cur_bg,
-            self._cur_border,
-            self._palette.bg_root,
-        )
-
     def _redraw_card_frame(self, bg: str, border: str) -> None:
         self._cur_bg = bg
         self._cur_border = border
-        w = self._bg_canvas.winfo_width()
-        h = self._bg_canvas.winfo_height()
-        if w >= 10 and h >= 10:
-            draw_rounded_card_bg(
-                self._bg_canvas, w, h, 8, bg, border, self._palette.bg_root
-            )
+        self._panel.set_colors(fill=bg, border=border, outer=self._palette.bg_root)
 
     def _bind_interactive_tree(self, widget: tk.Widget) -> None:
         widget.bind("<Enter>", self._on_hover_enter, add="+")
