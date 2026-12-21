@@ -13,7 +13,12 @@ $sc = $wsh.CreateShortcut($shortcutPath)
 $sc.TargetPath = "wscript.exe"
 $sc.Arguments = "`"$target`""
 $sc.WorkingDirectory = $appDir
-$sc.IconLocation = "shell32.dll,21"
+$icon = Join-Path $appDir "assets\token_meter.ico"
+if (Test-Path $icon) {
+    $sc.IconLocation = "$icon,0"
+} else {
+    $sc.IconLocation = "shell32.dll,21"
+}
 $sc.Description = "Claude, Codex, and Gemini CLI Token Meter"
 $sc.Save()
 
