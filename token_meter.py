@@ -52,7 +52,12 @@ from status_logic import (  # noqa: F401 - re-exported for compatibility
     compute_mascot_eye_mood,
     compute_quota_status_message,
     compute_weekly_pace_guardrail,
+    REFRESH_IDLE_TOOLTIP,
+    REFRESH_MIN_SPIN_SECS,
+    REFRESH_SPINNER_FRAMES,
+    REFRESH_TIMEOUT_SECS,
     format_eta_mins,
+    format_manual_refresh_result,
     is_recently_refreshed_5h,
     select_best_provider,
 )
@@ -95,7 +100,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.14.3"
+APP_VERSION = "0.1.15.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -1524,6 +1529,13 @@ class TokenMeterApp:
         self._cli_sync_running: bool = False
         self._last_cli_sync_ts: float = 0.0
         self._cli_sync_job: str | None = None
+        # Header refresh button: "" (idle) -> "sync" -> "fetch" -> idle
+        self._manual_stage: str = ""
+        self._manual_started: float = 0.0
+        self._manual_synced: list[str] = []
+        self._manual_refetch_queued: bool = False
+        self._refresh_spin_job: str | None = None
+        self._refresh_spin_idx: int = 0
         self._update_checking: bool = False
         self._available_update_tag: str | None = None
         self._available_update_url: str = RELEASES_PAGE_URL
@@ -2141,9 +2153,8 @@ class TokenMeterApp:
         self.viz_btn.pack(side="left")
         attach_tooltip(self.viz_btn, "Show or hide daily stacked bar chart & 3-month heatmap")
 
-        self.refresh_btn = self._make_icon_btn(
-            self.ctrl_frame, "↻", self.trigger_refresh, tooltip="Refresh usage now"
-        )
+        self.refresh_btn = self._make_icon_btn(self.ctrl_frame, "↻", self.manual_refresh)
+        self._refresh_tip = attach_tooltip(self.refresh_btn, REFRESH_IDLE_TOOLTIP)
         self.refresh_btn.pack(side="left")
 
         self.opacity_btn = self._make_icon_btn(
@@ -2395,7 +2406,7 @@ class TokenMeterApp:
         self.menu.add_command(label="Toggle Compact Mode", command=self._toggle_compact)
         self.menu.add_command(label="Toggle Always on Top", command=self._toggle_pin)
         self.menu.add_command(label="Cycle Opacity", command=self._cycle_opacity)
-        self.menu.add_command(label="Refresh Now", command=self.trigger_refresh)
+        self.menu.add_command(label="Refresh Now", command=self.manual_refresh)
         self.menu.add_command(
             label=f"Check for Updates (v{APP_VERSION})…",
             command=lambda: self._trigger_update_check(silent=False),
@@ -3775,6 +3786,71 @@ class TokenMeterApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def manual_refresh(self) -> None:
+        """Header ↻ / menu / tray refresh: sync live CLI quota, then re-read local logs."""
+        if self._manual_stage:
+            return
+        self._manual_stage = "sync"
+        self._manual_started = time.time()
+        self._manual_synced = []
+        self._manual_refetch_queued = False
+        self._refresh_spin_idx = 0
+        self._refresh_spin_tick()
+        # A sync already in flight will report through _on_cli_sync_done as well.
+        self._trigger_live_cli_sync()
+
+    def _on_cli_sync_done(self, synced: Any) -> None:
+        if self._manual_stage == "sync":
+            self._manual_synced = [k for k, ok in dict(synced or {}).items() if ok]
+            self._manual_stage = "fetch"
+            if self._is_fetching:
+                # The fetch in flight started before the sync finished; fetch once more after it.
+                self._manual_refetch_queued = True
+                return
+        self.trigger_refresh()
+
+    def _manual_after_data(self, error: str | None) -> None:
+        """Called after every data result; completes a pending header refresh."""
+        if self._manual_stage != "fetch" or self._is_fetching:
+            return
+        if self._manual_refetch_queued and error is None:
+            self._manual_refetch_queued = False
+            self.trigger_refresh()
+            return
+        self._manual_stage = "done"
+        delay_ms = int(max(0.0, REFRESH_MIN_SPIN_SECS - (time.time() - self._manual_started)) * 1000)
+        self.root.after(delay_ms, lambda: self._finish_manual_refresh(error))
+
+    def _refresh_spin_tick(self) -> None:
+        self._refresh_spin_job = None
+        if not self._manual_stage:
+            return
+        if time.time() - self._manual_started > REFRESH_TIMEOUT_SECS:
+            self._finish_manual_refresh("timed out")
+            return
+        frame = REFRESH_SPINNER_FRAMES[self._refresh_spin_idx % len(REFRESH_SPINNER_FRAMES)]
+        self._refresh_spin_idx += 1
+        self.refresh_btn.config(text=frame, fg=self.palette.accent_fg)
+        self._refresh_spin_job = self.root.after(120, self._refresh_spin_tick)
+
+    def _finish_manual_refresh(self, error: str | None) -> None:
+        if not self._manual_stage:
+            return
+        self._manual_stage = ""
+        self._manual_refetch_queued = False
+        if self._refresh_spin_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_spin_job)
+            except Exception:
+                pass
+            self._refresh_spin_job = None
+        status, tip = format_manual_refresh_result(
+            self._manual_synced, error, time.strftime("%H:%M:%S")
+        )
+        self.refresh_btn.config(text="↻", fg=self.palette.text_secondary)
+        self._refresh_tip.text = tip
+        self.status_lbl.config(text=status)
+
     def _arm_cli_sync_timer(self) -> None:
         if self._cli_sync_job is not None:
             try:
@@ -3806,11 +3882,14 @@ class TokenMeterApp:
         self.status_lbl.config(text="Syncing CLI quota…")
 
         def _worker() -> None:
+            synced: dict[str, bool] = {}
             try:
-                self.collector.sync_live_cli_quotas()
+                synced = self.collector.sync_live_cli_quotas()
+            except Exception:
+                log.exception("live CLI sync failed")
             finally:
                 self._cli_sync_running = False
-                self._result_queue.put(("__cli_sync_done__", None, None))
+                self._result_queue.put(("__cli_sync_done__", synced, None))  # type: ignore[arg-type]
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3871,7 +3950,7 @@ class TokenMeterApp:
             while True:
                 tf, summaries, err = self._result_queue.get_nowait()
                 if tf == "__cli_sync_done__":
-                    self.trigger_refresh()
+                    self._on_cli_sync_done(summaries)
                 elif tf == "__update_done__":
                     self._on_update_result(summaries)
                 elif tf == "__tray_show__":
@@ -3880,14 +3959,16 @@ class TokenMeterApp:
                     self._toggle_compact()
                     self._bring_to_front()
                 elif tf == "__tray_refresh__":
-                    self.trigger_refresh()
+                    self.manual_refresh()
                 elif tf == "__tray_quit__":
                     self._quit()
                     return
                 elif err is not None:
                     self._on_data_error(err)
+                    self._manual_after_data(err)
                 elif summaries is not None:
                     self._on_data_ready(tf, summaries)
+                    self._manual_after_data(None)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
