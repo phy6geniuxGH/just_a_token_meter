@@ -409,10 +409,10 @@ CLAUDE_POLL_BACKOFF_SECS = 900  # after a failed poll or a missing / expired tok
 CLAUDE_POLL_TIMEOUT_SECS = 6
 
 
-def should_poll_claude_usage(
+def should_poll_usage(
     now_ts: float, last_attempt_ts: float, newest_reading_ts: float, backoff_until: float = 0.0, force: bool = False
 ) -> bool:
-    """Shared rule (Python & Rust `should_poll_claude_usage`) for the opt-in Claude usage poll."""
+    """Shared rule (Python & Rust `should_poll_usage`) for the opt-in Claude and OpenAI usage polls."""
     if last_attempt_ts > 0:
         min_gap = CLAUDE_POLL_FORCE_MIN_SECS if force else CLAUDE_POLL_MIN_SECS
         if now_ts - last_attempt_ts < min_gap:
@@ -422,6 +422,9 @@ def should_poll_claude_usage(
     if now_ts < backoff_until:
         return False
     return newest_reading_ts <= 0 or now_ts - newest_reading_ts >= CLAUDE_POLL_STALE_SECS
+
+
+should_poll_claude_usage = should_poll_usage  # name used by v0.1.15.1
 
 
 def parse_claude_usage_response(data: Any, now_ts: float) -> dict[str, tuple[float, float, float | None]]:
@@ -458,6 +461,81 @@ def read_claude_oauth_token(home: pathlib.Path, now_ts: float) -> str | None:
     if isinstance(exp, (int, float)) and exp / 1000.0 <= now_ts + 60:
         return None  # expired: Claude Code renews it on its next run; never refreshed here
     return token
+
+
+# Opt-in OpenAI (Codex) usage poll (online). Same reason and rules as the Claude poll: ChatGPT and
+# Codex cloud use leave no local logs, and rollout rate_limits only refresh while the Codex CLI runs.
+# Asks the endpoint the Codex CLI uses, with its sign-in token from ~/.codex/auth.json (read-only:
+# never stored, logged or refreshed; sent only to chatgpt.com).
+OPENAI_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+
+
+def _jwt_exp(token: str) -> float | None:
+    """The `exp` claim of a JWT (payload only, signature not checked), or None."""
+    import base64
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload.encode("ascii"))).get("exp")
+        return float(exp) if isinstance(exp, (int, float)) else None
+    except Exception:  # noqa: BLE001 - not a JWT
+        return None
+
+
+def read_codex_oauth_token(home: pathlib.Path, now_ts: float) -> tuple[str, str | None] | None:
+    """(access_token, account_id) from ~/.codex/auth.json, or None if missing, API-key only or expired."""
+    try:
+        data = json.loads((home / ".codex" / "auth.json").read_text(encoding="utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001 - missing or unreadable: no poll
+        return None
+    tokens = data.get("tokens") if isinstance(data, dict) else None
+    if not isinstance(tokens, dict):
+        return None  # API-key sign-in has no plan quota to show
+    token = tokens.get("access_token")
+    if not isinstance(token, str) or not token.strip():
+        return None
+    exp = _jwt_exp(token.strip())
+    if exp is not None and exp <= now_ts + 60:
+        return None  # expired: the Codex CLI renews it on its next run; never refreshed here
+    acct = tokens.get("account_id")
+    return token.strip(), (acct.strip() if isinstance(acct, str) and acct.strip() else None)
+
+
+def parse_openai_usage_response(data: Any, now_ts: float) -> dict[str, tuple[float, float, float | None]]:
+    """Maps {rate_limit: {primary_window|secondary_window: {used_percent, limit_window_seconds, reset_at}}}.
+
+    Windows are mapped by length (< 1 day = 5h bar), like rollout rate_limits, since some plans report
+    the weekly window as primary.
+    """
+    out: dict[str, tuple[float, float, float | None]] = {}
+    if not isinstance(data, dict):
+        return out
+    rl = data.get("rate_limit") or data.get("rateLimit") or data.get("rate_limits") or data.get("rateLimits")
+    if not isinstance(rl, dict):
+        return out
+    for keys, default_secs in ((("primary_window", "primaryWindow", "primary"), 5 * 3600), (("secondary_window", "secondaryWindow", "secondary"), 7 * 86400)):
+        w = next((rl[k] for k in keys if isinstance(rl.get(k), dict)), None)
+        if w is None:
+            continue
+        try:
+            pct = float(w.get("used_percent", w.get("usedPercent")))
+        except (TypeError, ValueError):
+            continue
+        try:
+            win_secs = int(float(w.get("limit_window_seconds") or w.get("limitWindowSeconds") or 0)) or default_secs
+        except (TypeError, ValueError):
+            win_secs = default_secs
+        reset = _parse_iso_timestamp(w.get("reset_at", w.get("resetAt", w.get("resets_at"))))
+        if reset is None and w.get("reset_after_seconds") is not None:
+            try:
+                reset = now_ts + float(w["reset_after_seconds"])
+            except (TypeError, ValueError):
+                reset = None
+        out["5h" if win_secs < 86400 else "7d"] = (now_ts, max(0.0, min(100.0, pct)), reset)
+    return out
 
 
 def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> Any:
@@ -702,6 +780,10 @@ class UsageCollector:
         self._claude_poll_ok_ts = 0.0
         self._claude_poll_backoff_until = 0.0
         self._http_get = _http_get_json  # injectable for tests
+        self._openai_poll_attempt_ts = 0.0
+        self._openai_poll_ok_ts = 0.0
+        self._openai_poll_backoff_until = 0.0
+        self._codex_reading_ts = 0.0  # newest exact rollout rate_limits time (set by collect_codex)
 
     def _find_orca_readings_path(self) -> pathlib.Path | None:
         """Locates Orca's local non-secret usage readings cache if installed (100% offline)."""
@@ -835,7 +917,7 @@ class UsageCollector:
         cached = self._read_claude_cached_utilization()
         cache_ts = cached.get("fetched_ts", 0.0) if cached and cached.get("fetched_exact") else 0.0
         newest = max(float(cache_ts or 0.0), self._claude_poll_ok_ts)
-        if not should_poll_claude_usage(
+        if not should_poll_usage(
             now, self._claude_poll_attempt_ts, newest, self._claude_poll_backoff_until, force=force
         ):
             return False
@@ -866,6 +948,43 @@ class UsageCollector:
         self._claude_poll_ok_ts = now
         self._claude_poll_backoff_until = 0.0
         return True
+
+    def poll_openai_usage(self, force: bool = False) -> bool:
+        """Opt-in: fetches Codex 5h / weekly usage from the server when local readings are stale."""
+        now = self._now()
+        newest = max(self._codex_reading_ts, self._openai_poll_ok_ts)
+        if not should_poll_usage(now, self._openai_poll_attempt_ts, newest, self._openai_poll_backoff_until, force=force):
+            return False
+        self._openai_poll_attempt_ts = now
+        creds = read_codex_oauth_token(self.home, now)
+        if creds is None:
+            self._openai_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.info("OpenAI usage poll skipped: no valid Codex sign-in (run the Codex CLI to renew it)")
+            return False
+        token, account_id = creds
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": "just-a-token-meter"}
+        if account_id:
+            headers["ChatGPT-Account-Id"] = account_id
+        try:
+            data = self._http_get(OPENAI_USAGE_URL, headers, CLAUDE_POLL_TIMEOUT_SECS)
+        except Exception as exc:  # noqa: BLE001 - network / HTTP errors (messages carry no token)
+            self._openai_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.warning("OpenAI usage poll failed: %s", getattr(exc, "code", None) or type(exc).__name__)
+            return False
+        parsed = parse_openai_usage_response(data, now)
+        if not parsed:
+            self._openai_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.warning("OpenAI usage poll: unexpected response shape")
+            return False
+        self._live_cli_quotas["codex"] = parsed
+        self._openai_poll_ok_ts = now
+        self._openai_poll_backoff_until = 0.0
+        return True
+
+    def clear_openai_usage_poll(self) -> None:
+        """Drops the last polled reading (used when the poll is switched off)."""
+        self._live_cli_quotas.pop("codex", None)
+        self._openai_poll_ok_ts = 0.0
 
     def clear_claude_usage_poll(self) -> None:
         """Drops the last polled reading (used when the poll is switched off)."""
@@ -1514,6 +1633,7 @@ class UsageCollector:
 
         now_ts = self._now()
         rl_ts = latest_rl[0] if latest_rl is not None else 0.0
+        self._codex_reading_ts = rl_ts if rl_exact else 0.0  # gate for the opt-in OpenAI poll
         base_5h_ts = 0.0
         base_7d_ts = 0.0
 

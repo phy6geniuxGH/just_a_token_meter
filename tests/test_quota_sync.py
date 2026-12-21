@@ -732,5 +732,75 @@ class TestClaudeUsagePoll(unittest.TestCase):
             c2._http_get.assert_not_called()
 
 
+class TestOpenAIUsagePoll(unittest.TestCase):
+    """Opt-in OpenAI (Codex) usage poll. Parsing cases match Rust `openai_usage_response_and_token`."""
+
+    NOW = 1_800_000_000.0
+
+    @staticmethod
+    def _jwt(exp: float) -> str:
+        import base64
+
+        payload = base64.urlsafe_b64encode(json.dumps({"exp": int(exp)}).encode()).decode().rstrip("=")
+        return f"h.{payload}.s"
+
+    def _home(self, tmp: str, exp_in: float = 3600.0, auth: dict | None = None) -> pathlib.Path:
+        home = pathlib.Path(tmp)
+        (home / ".codex").mkdir(parents=True, exist_ok=True)
+        if auth is None:
+            auth = {"tokens": {"access_token": self._jwt(self.NOW + exp_in), "account_id": "acct"}}
+        (home / ".codex" / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+        return home
+
+    def test_parse_maps_by_window_length(self) -> None:
+        p = collectors.parse_openai_usage_response
+        weekly_primary = {"rate_limit": {"primary_window": {"used_percent": 42.0, "limit_window_seconds": 604800, "reset_at": 1800100000}, "secondary_window": None}}
+        out = p(weekly_primary, self.NOW)
+        self.assertNotIn("5h", out)
+        self.assertEqual(out["7d"], (self.NOW, 42.0, 1800100000.0))
+        both = {"rate_limit": {"primary_window": {"used_percent": 7.5, "limit_window_seconds": 18000, "reset_after_seconds": 600}, "secondary_window": {"used_percent": 30, "limit_window_seconds": 604800}}}
+        out = p(both, self.NOW)
+        self.assertEqual(out["5h"][2], self.NOW + 600)
+        self.assertEqual(out["7d"][1], 30.0)
+        self.assertEqual(p({"unexpected": 1}, self.NOW), {})
+
+    def test_token_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self.assertEqual(collectors.read_codex_oauth_token(home, self.NOW), (self._jwt(self.NOW + 3600), "acct"))
+            self._home(tmp, exp_in=30)
+            self.assertIsNone(collectors.read_codex_oauth_token(home, self.NOW))  # expires within a minute
+            self._home(tmp, auth={"OPENAI_API_KEY": "sk-x", "tokens": None})
+            self.assertIsNone(collectors.read_codex_oauth_token(home, self.NOW))  # API-key sign-in
+
+    def test_poll_stores_reading_with_headers(self) -> None:
+        resp = {"rate_limit": {"primary_window": {"used_percent": 12.0, "limit_window_seconds": 18000, "reset_at": 1800010000}, "secondary_window": {"used_percent": 33.0, "limit_window_seconds": 604800, "reset_at": 1800300000}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            c = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+            get = mock.Mock(return_value=resp)
+            c._http_get = get
+            self.assertTrue(c.poll_openai_usage())
+            url, headers, _t = get.call_args.args
+            self.assertEqual(url, "https://chatgpt.com/backend-api/wham/usage")
+            self.assertEqual(headers["Authorization"], "Bearer " + self._jwt(self.NOW + 3600))
+            self.assertEqual(headers["ChatGPT-Account-Id"], "acct")
+            self.assertFalse(c.poll_openai_usage())  # fresh: no second call
+            self.assertEqual(c._live_cli_quotas["codex"]["5h"], (self.NOW, 12.0, 1800010000.0))
+            self.assertEqual(c._live_cli_quotas["codex"]["7d"][1], 33.0)
+
+    def test_failure_backs_off_and_never_logs_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            tok = self._jwt(self.NOW + 3600)
+            c = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+            c._http_get = mock.Mock(side_effect=OSError("boom " + tok))
+            with self.assertLogs("token_meter.collectors", level="WARNING") as logs:
+                self.assertFalse(c.poll_openai_usage())
+            self.assertNotIn(tok, "\n".join(logs.output))
+            self.assertGreater(c._openai_poll_backoff_until, self.NOW)
+            self.assertNotIn("codex", c._live_cli_quotas)
+
+
 if __name__ == "__main__":
     unittest.main()
