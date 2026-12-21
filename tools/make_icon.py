@@ -140,6 +140,7 @@ def sd_tapered_segment(x: float, y: float, ax: float, ay: float, bx: float, by: 
 IRIS_R, IRIS_GAP = 19.0, 3.5
 IRIS_GRAY = (0xAE, 0xB6, 0xC2)
 HAND_DEG = 60.0  # hand inclination from the vertical, towards the right
+HAND_OVERSHOOT = 14.0  # how far the pointed tip reaches beyond the gauge outer edge
 GAUGE_STOPS = [SKY, GREEN, AMBER, RED]
 
 
@@ -185,7 +186,7 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     s_mid = (-qb + math.sqrt(qb * qb - 4 * qc)) / 2
     a_at = math.atan2(-(dy * s_mid - c), dx * s_mid)
     u_at = max(0.0, min(1.0, (a_l - a_at) / (a_l - a_r)))
-    tip = s_mid + (w_l + (w_r - w_l) * u_at) / 2.0 - 2.0
+    tip = s_mid + (w_l + (w_r - w_l) * u_at) / 2.0 + HAND_OVERSHOOT  # tip past the gauge
     lo, hi = 0.0, tip
     for _ in range(24):
         mid = (lo + hi) / 2
