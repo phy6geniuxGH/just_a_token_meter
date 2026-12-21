@@ -1,16 +1,56 @@
 name: Build Release Binaries
 
+# Builds the Rust binaries for every OS and attaches them to the GitHub Release.
+# Triggers:
+# - release published: the normal path (`gh release create` makes the tag through the API,
+#   and API-created tags do NOT fire a `push` event, so `push: tags` alone never ran).
+# - push of a v* tag: when the tag is pushed with `git push origin vX.Y.Z.W`.
+# - workflow_dispatch: manual rebuild, e.g. `gh workflow run release.yml --ref vX.Y.Z.W`.
 on:
+  release:
+    types: [published]
   push:
     tags:
       - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# A tag pushed with git AND published as a release fires two events; run them one at a time
+# (the second run re-uploads the same files, which the release action overwrites).
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tkinter and Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - name: Python tests
+        run: python3 -m unittest discover -s tests -v
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Rust tests
+        working-directory: rust
+        run: cargo test
+
   build:
+    needs: test
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +93,9 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
-      - name: Attach binary to GitHub Release immediately
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach binary to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.release.tag_name || github.ref_name }}
           files: ${{ matrix.artifact }}
