@@ -141,6 +141,7 @@ Stored locally next to `token_meter.py` (excluded from Git via `.gitignore`):
 
 ## 7. Build & Release Pipeline
 
-`.github/workflows/release.yml` automatically builds native Rust binaries on every `v*` tag (or manual `workflow_dispatch`):
+`.github/workflows/release.yml` builds native Rust binaries when a GitHub Release is **published** (the normal path: `gh release create vX.Y.Z.W` creates the tag through the API, which does not fire a tag `push` event), when a `v*` tag is pushed with `git push origin vX.Y.Z.W`, or manually (`gh workflow run release.yml --ref vX.Y.Z.W`):
+- **Test gate:** a `test` job runs the Python suite and `cargo test` first; binaries build only if it passes.
 - **Matrix:** `windows-latest` (`TokenMeter-Windows.exe`), `macos-latest` (`TokenMeter-macOS`), `ubuntu-latest` (`TokenMeter-Linux`).
 - **Optimizations:** `Swatinem/rust-cache@v2` (`workspaces: rust`), `fail-fast: false`, and immediate per-OS binary upload via `softprops/action-gh-release@v2` so Windows and Linux attach as soon as they finish without waiting on macOS runner queues.

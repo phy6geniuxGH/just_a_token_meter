@@ -80,7 +80,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.13.1"
+APP_VERSION = "0.1.13.2"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -1637,7 +1637,9 @@ class TokenMeterApp:
         self._picking_color: bool = False
         self.palette = resolve_palette(self.theme_cfg, self._anim_phase)
 
-        self.collector = UsageCollector(custom_limits=self.cfg.get("custom_limits"))
+        self.collector = UsageCollector(
+            custom_limits=self.cfg.get("custom_limits"), state_path=APP_DIR / "quota_state.json"
+        )
         self.timeframe: str = self.cfg["timeframe"]
         self.always_on_top: bool = bool(self.cfg["always_on_top"])
         self.compact: bool = bool(self.cfg["compact"])
