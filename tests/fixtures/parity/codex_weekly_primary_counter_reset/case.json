@@ -1,0 +1,16 @@
+{
+  "description": "Token counter drops 3000 -> 500 (new session in the same file) and must re-baseline: 1000 + 2000 + 1000. The weekly window arrives as 'primary' (window_minutes 10080) with a timestamp without offset (UTC) and must fill the weekly bar, not the 5h bar.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "codex": {
+      "total_tokens": 4000,
+      "window_5h_tokens": 4000,
+      "window_7d_tokens": 4000,
+      "avail_5h_pct": null,
+      "avail_7d_pct": 70.0,
+      "live_7d": true,
+      "resets_7d_at": 1800258300
+    }
+  }
+}

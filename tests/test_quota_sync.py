@@ -15,7 +15,7 @@ from unittest import mock
 
 import collectors
 import themes
-import token_meter
+import status_logic
 
 
 class TestQuotaSyncRegression(unittest.TestCase):
@@ -306,40 +306,40 @@ class TestQuotaSyncRegression(unittest.TestCase):
 
     def test_quota_status_messages_and_version_comparison(self) -> None:
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 95.0), ("OpenAI", 92.0)]),
+            status_logic.compute_quota_status_message([("Claude", 95.0), ("OpenAI", 92.0)]),
             ("Let's build", "high"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 80.0), ("OpenAI", 95.0)]),
+            status_logic.compute_quota_status_message([("Claude", 80.0), ("OpenAI", 95.0)]),
             ("build more", "good"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 60.0), ("OpenAI", 95.0)]),
+            status_logic.compute_quota_status_message([("Claude", 60.0), ("OpenAI", 95.0)]),
             ("We still got millage!", "mid"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 35.0), ("OpenAI", 95.0)]),
+            status_logic.compute_quota_status_message([("Claude", 35.0), ("OpenAI", 95.0)]),
             ("We can still get through this", "low"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 12.0), ("OpenAI", 90.0)]),
+            status_logic.compute_quota_status_message([("Claude", 12.0), ("OpenAI", 90.0)]),
             ("Claude tokens near depletion. Wrap things up!", "critical"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 12.0), ("Google AI", 5.0), ("OpenAI", 90.0)]),
+            status_logic.compute_quota_status_message([("Claude", 12.0), ("Google AI", 5.0), ("OpenAI", 90.0)]),
             ("Claude and Google AI tokens near depletion. Wrap things up!", "critical"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 12.0), ("OpenAI", 5.0)]),
+            status_logic.compute_quota_status_message([("Claude", 12.0), ("OpenAI", 5.0)]),
             ("All tokens near depletion. Wrap things up!", "critical"),
         )
-        self.assertGreater(token_meter._parse_version_tuple("v0.1.8.0"), token_meter._parse_version_tuple("0.1.7.1"))
-        self.assertEqual(token_meter._parse_version_tuple("v0.1.7.1"), token_meter._parse_version_tuple("0.1.7.1"))
+        self.assertGreater(status_logic._parse_version_tuple("v0.1.8.0"), status_logic._parse_version_tuple("0.1.7.1"))
+        self.assertEqual(status_logic._parse_version_tuple("v0.1.7.1"), status_logic._parse_version_tuple("0.1.7.1"))
 
     def test_refreshed_5h_detection_and_status_messaging(self) -> None:
         now = 1_800_000_000.0
         # Transition from 40% -> 100% triggers refreshed cue
-        is_ref, ts = token_meter.is_recently_refreshed_5h(
+        is_ref, ts = status_logic.is_recently_refreshed_5h(
             avail_5h_pct=100.0,
             resets_5h_at=now + 17800.0,
             now_ts=now,
@@ -351,7 +351,7 @@ class TestQuotaSyncRegression(unittest.TestCase):
         self.assertIsNotNone(ts)
 
         # Fresh launch within first 15m of a 5h block (4h50m remaining) triggers refreshed cue
-        is_ref2, _ = token_meter.is_recently_refreshed_5h(
+        is_ref2, _ = status_logic.is_recently_refreshed_5h(
             avail_5h_pct=100.0,
             resets_5h_at=now + 17400.0,
             now_ts=now,
@@ -359,7 +359,7 @@ class TestQuotaSyncRegression(unittest.TestCase):
         self.assertTrue(is_ref2)
 
         # Drops below 95% clears refreshed cue
-        is_ref3, ts3 = token_meter.is_recently_refreshed_5h(
+        is_ref3, ts3 = status_logic.is_recently_refreshed_5h(
             avail_5h_pct=92.0,
             resets_5h_at=now + 17400.0,
             now_ts=now + 60.0,
@@ -371,15 +371,15 @@ class TestQuotaSyncRegression(unittest.TestCase):
 
         # Status display messages with recently refreshed providers
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 65.0)], ["Claude"]),
+            status_logic.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 65.0)], ["Claude"]),
             ("Claude has just refreshed to 100% — ready to use!", "refreshed"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 10.0), ("OpenAI", 100.0)], ["OpenAI"]),
+            status_logic.compute_quota_status_message([("Claude", 10.0), ("OpenAI", 100.0)], ["OpenAI"]),
             ("Claude near depletion — OpenAI just refreshed, switch over!", "critical"),
         )
         self.assertEqual(
-            token_meter.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 100.0)], ["Claude", "OpenAI"]),
+            status_logic.compute_quota_status_message([("Claude", 100.0), ("OpenAI", 100.0)], ["Claude", "OpenAI"]),
             ("All quotas just refreshed to 100% — let's build!", "refreshed"),
         )
 
@@ -396,14 +396,14 @@ class TestQuotaSyncRegression(unittest.TestCase):
     def test_burn_eta_best_provider_weekly_guardrail_and_eye_mood(self) -> None:
         now = 1_800_000_000.0
         # Burn rate: 80% -> 60% over 20 minutes = 1%/min -> 60m to 0%
-        eta = token_meter.compute_burn_eta_minutes(
+        eta = status_logic.compute_burn_eta_minutes(
             [(now - 1200.0, 80.0), (now, 60.0)],
             now,
         )
         self.assertIsNotNone(eta)
         self.assertAlmostEqual(eta or 0.0, 60.0, places=1)
-        self.assertEqual(token_meter.format_eta_mins(42.0), "~42m")
-        self.assertEqual(token_meter.format_eta_mins(75.0), "~1h15m")
+        self.assertEqual(status_logic.format_eta_mins(42.0), "~42m")
+        self.assertEqual(status_logic.format_eta_mins(75.0), "~1h15m")
 
         # Best provider selection among visible providers
         s_claude = collectors.AgentSummary(
@@ -426,32 +426,32 @@ class TestQuotaSyncRegression(unittest.TestCase):
             daily_tokens={"2026-12-19": 10_000_000},
             last_activity=now - 300.0,
         )
-        self.assertEqual(token_meter.select_best_provider([s_claude, s_codex]), "codex")
-        self.assertIsNone(token_meter.select_best_provider([s_claude]))
+        self.assertEqual(status_logic.select_best_provider([s_claude, s_codex]), "codex")
+        self.assertIsNone(status_logic.select_best_provider([s_claude]))
 
         # Weekly budget pace guardrail (>20% of weekly cap burned in a single day)
         # s_claude: 70% left => 30% used = 210M => implied 7d cap = 700M; today 180M = 25.7% > 20%
-        guard_claude = token_meter.compute_weekly_pace_guardrail(s_claude, "2026-12-19")
+        guard_claude = status_logic.compute_weekly_pace_guardrail(s_claude, "2026-12-19")
         self.assertIsNotNone(guard_claude)
         self.assertGreater(guard_claude or 0.0, 25.0)
         # s_codex: 85% left => 15% used = 50M => implied 7d cap = 333M; today 10M = 3% <= 20% -> None
-        self.assertIsNone(token_meter.compute_weekly_pace_guardrail(s_codex, "2026-12-19"))
+        self.assertIsNone(status_logic.compute_weekly_pace_guardrail(s_codex, "2026-12-19"))
 
         # Micro-mascot eye mood transitions
         self.assertEqual(
-            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now),
+            status_logic.compute_mascot_eye_mood([s_claude, s_codex], set(), now),
             "normal",
         )
         self.assertEqual(
-            token_meter.compute_mascot_eye_mood([s_claude, s_codex], {"codex"}, now),
+            status_logic.compute_mascot_eye_mood([s_claude, s_codex], {"codex"}, now),
             "refreshed",
         )
         self.assertEqual(
-            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now, fast_burn=True),
+            status_logic.compute_mascot_eye_mood([s_claude, s_codex], set(), now, fast_burn=True),
             "alert",
         )
         self.assertEqual(
-            token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now + 3600.0),
+            status_logic.compute_mascot_eye_mood([s_claude, s_codex], set(), now + 3600.0),
             "sleepy",
         )
 
