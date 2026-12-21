@@ -38,6 +38,14 @@ class AppIconTests(unittest.TestCase):
         self.assertEqual(rows[0][0][3], 0.0)
         self.assertGreater(rows[16][16][3], 0.99)
 
+    def test_rust_build_embeds_ico(self) -> None:
+        """rust/build.rs embeds the committed .ico as the Windows .exe resource icon."""
+        build = (ROOT / "rust" / "build.rs").read_text(encoding="utf-8")
+        cargo = (ROOT / "rust" / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn('"../assets/token_meter.ico"', build)
+        self.assertIn("winresource", cargo)
+        self.assertTrue((ROOT / "rust" / ".." / "assets" / "token_meter.ico").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
