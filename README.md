@@ -51,7 +51,7 @@ No terminal, PowerShell, or scripts needed:
 - **Header refresh (`↻`):** re-reads local logs and runs a live CLI sync, with a spinner while it works and an "Updated HH:MM:SS" tooltip (also in the right-click menu and the tray as **Refresh Now**)
 - **Edge snap & auto-hide on all four edges:** with **Edge Auto-Hide Peek** on (in **Settings (⚙)**), drag the widget to any screen edge. Left and right slide out of view; top and bottom collapse to a thin strip, and the bottom strip sits just above the taskbar. Hover the strip to bring it back
 - **Opt-in Claude usage poll (off by default, online):** keeps the Claude 5h and weekly bars in line with claude.ai while Claude Code is idle, by asking Anthropic's usage endpoint at most every 5 minutes with Claude Code's own sign-in (**Settings (⚙)**)
-- **Token Meter app icon** for the desktop shortcut, window, taskbar and tray (Python and Rust)
+- **Token Meter app icon** for the desktop shortcut, window, taskbar and tray (Python and Rust), embedded in the Windows `.exe` itself
 - **All-sides & all-corners dynamic resizing**, scrollable viewport (never overlaps taskbar), hover tooltips, compact 1-row pill mode (`Esc`), opacity cycle (`◐`), always-on-top (`PIN`), and **Settings (⚙)** for token caps, bar display, dashboard look, live CLI sync and update checks
 
 ---
