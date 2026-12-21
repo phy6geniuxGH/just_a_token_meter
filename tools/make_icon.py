@@ -139,7 +139,7 @@ def sd_tapered_segment(x: float, y: float, ax: float, ay: float, bx: float, by: 
 # Final icon (variant F) eye: larger red iris, thin negative gap
 IRIS_R, IRIS_GAP = 19.0, 3.5
 IRIS_GRAY = (0xAE, 0xB6, 0xC2)
-HAND_DEG = 60.0  # hand inclination from the vertical, towards the right
+HAND_DEG = 45.0  # hand inclination from the vertical, towards the right
 HAND_OVERSHOOT = 14.0  # how far the pointed tip reaches beyond the gauge outer edge
 GAUGE_STOPS = [SKY, GREEN, AMBER, RED]
 
