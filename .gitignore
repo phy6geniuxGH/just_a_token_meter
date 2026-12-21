@@ -9,6 +9,8 @@ venv/
 config.json
 quota_state.json
 quota_state.json.tmp
+config.json.tmp
+token_meter.log*
 *.mp4
 
 # Local agent instructions & session logs (kept local only)
@@ -25,3 +27,6 @@ rust/target/
 Thumbs.db
 .vscode/
 .idea/
+
+# Release notes are drafted locally and published with `gh release create --notes-file`
+docs/release_notes/
