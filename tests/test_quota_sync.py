@@ -122,7 +122,8 @@ class TestQuotaSyncRegression(unittest.TestCase):
 
         self.assertEqual(s.window_5h_tokens, 0)
         self.assertEqual(s.avail_5h_pct, 100.0)
-        self.assertTrue(s.limit_5h_is_live)
+        # Inferred from the reset time, not a fresh server value -> shown as an estimate.
+        self.assertFalse(s.limit_5h_is_live)
         self.assertIsNone(s.limit_5h_resets_at)
         self.assertEqual(s.avail_7d_pct, 54.0)
         self.assertTrue(s.limit_7d_is_live)
@@ -246,7 +247,8 @@ class TestQuotaSyncRegression(unittest.TestCase):
         with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
             s = collector.collect_claude(now - 5 * 3600, now - 5 * 3600, now - 7 * 86400, now - 30 * 86400)
         self.assertEqual(s.avail_5h_pct, 100.0)
-        self.assertTrue(s.limit_5h_is_live)
+        # Inferred from the reset time, not a fresh server value -> shown as an estimate.
+        self.assertFalse(s.limit_5h_is_live)
         self.assertAlmostEqual(s.avail_7d_pct or 0.0, 92.0, places=1)
         self.assertTrue(s.limit_7d_is_live)
 
@@ -452,6 +454,152 @@ class TestQuotaSyncRegression(unittest.TestCase):
             token_meter.compute_mascot_eye_mood([s_claude, s_codex], set(), now + 3600.0),
             "sleepy",
         )
+
+
+class TestCalibrationGuards(unittest.TestCase):
+    """Calibration fix (v0.1.13.2): off-machine usage, low percentages, missing fetch times."""
+
+    H = 3600
+    D = 86400
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, rel: str, text: str) -> pathlib.Path:
+        p = self.home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def _claude_session(self, events: list[tuple[float, str, int]]) -> None:
+        rows = [
+            {
+                "timestamp": ts,
+                "message": {
+                    "id": mid,
+                    "model": "claude-opus-4",
+                    "usage": {"input_tokens": 0, "cache_read_input_tokens": tok, "output_tokens": 0},
+                },
+            }
+            for ts, mid, tok in events
+        ]
+        self._write(".claude/projects/demo/session.jsonl", "\n".join(json.dumps(r) for r in rows) + "\n")
+
+    def _claude_json(self, fetched_ts: float | None, seven: tuple[float, float]) -> None:
+        cuu: dict = {"utilization": {"seven_day": {"utilization": seven[0], "resets_at": seven[1]}}}
+        if fetched_ts is not None:
+            cuu["fetchedAtMs"] = int(fetched_ts * 1000)
+        self._write(".claude.json", json.dumps({"cachedUsageUtilization": cuu}))
+
+    def _collect_claude(self, collector: collectors.UsageCollector, now: float) -> collectors.AgentSummary:
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            return collector.collect_claude(now - 5 * self.H, now - 5 * self.H, now - 7 * self.D, now - 30 * self.D)
+
+    # --- pure functions -------------------------------------------------------------------
+
+    def test_calibrate_cap_rules(self) -> None:
+        ev = [(1000.0, 2_000_000)]
+        # Reliable (10% used, 2M tokens) -> 20M, but a larger stored lower bound wins.
+        self.assertEqual(collectors._calibrate_cap(ev, 5000, 2000.0, 10.0, 3000.0, prev_cap=0.0), (20e6, 20e6))
+        self.assertEqual(collectors._calibrate_cap(ev, 5000, 2000.0, 10.0, 3000.0, prev_cap=50e6), (50e6, 20e6))
+        # Below 5%: not reliable -> stored value if any, else rough measurement.
+        self.assertEqual(collectors._calibrate_cap(ev, 5000, 2000.0, 2.0, 3000.0, prev_cap=50e6), (50e6, 0.0))
+        self.assertEqual(collectors._calibrate_cap(ev, 5000, 2000.0, 2.0, 3000.0), (100e6, 0.0))
+        # Below 1%: stored value, else default; floor = 25% of the default cap.
+        self.assertEqual(collectors._calibrate_cap(ev, 5000, 2000.0, 0.5, 3000.0, default_cap=700e6), (700e6, 0.0))
+        self.assertEqual(
+            collectors._calibrate_cap(ev, 5000, 2000.0, 40.0, 3000.0, default_cap=700e6), (175e6, 5e6)
+        )
+
+    def test_projection_rise_is_limited_to_25_points(self) -> None:
+        now = 1_800_000_000.0
+        ev = [(now - self.H, 1_000_000), (now - 60, 500_000_000)]
+        used, _, live, _ = collectors._project_quota_reading(
+            ev, 7 * self.D, now, now - 1800, 10.0, now + self.D, cap=10e6
+        )
+        self.assertAlmostEqual(used, 35.0)
+        self.assertFalse(live)
+
+    def test_reading_without_time_is_never_live(self) -> None:
+        now = 1_800_000_000.0
+        used, _, live, _ = collectors._project_quota_reading([], 5 * self.H, now, 0.0, 30.0, now + self.H)
+        self.assertEqual(used, 30.0)
+        self.assertFalse(live)
+
+    # --- collector behavior ---------------------------------------------------------------
+
+    def test_off_machine_usage_does_not_collapse_weekly_bar(self) -> None:
+        # Server says 40% used but only 1M tokens were logged here (the rest came from the web or
+        # another PC). 2M local tokens since must NOT push the bar to 0% left.
+        now = time.time()
+        self._claude_session([(now - 2 * self.D, "a", 1_000_000), (now - 600, "b", 2_000_000)])
+        self._claude_json(now - self.H, (40.0, now + 3 * self.D))
+        s = self._collect_claude(collectors.UsageCollector(home=self.home), now)
+        # cap floored at 25% of 700M = 175M -> 40% + 2M/175M = ~41.1% used
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 100.0 - 40.0 - 2 / 1.75, places=2)
+        self.assertFalse(s.limit_7d_is_live)
+
+    def test_low_percentage_reuses_last_good_calibration(self) -> None:
+        now = time.time()
+        r_old = now - 2 * self.D
+        collector = collectors.UsageCollector(home=self.home)
+        # 1) Last week: 600M local tokens at 60% -> calibrated 1000M, stored.
+        self._claude_session([(r_old - 3 * self.D, "a", 600_000_000)])
+        self._claude_json(r_old - self.H, (60.0, r_old))
+        self._collect_claude(collector, now)
+        # 2) Fresh week reading at 0.5% (too coarse to calibrate), then 50M local tokens.
+        self._claude_session(
+            [(r_old - 3 * self.D, "a", 600_000_000), (now - 2 * self.H, "c", 1_000), (now - 600, "b", 50_000_000)]
+        )
+        self._claude_json(now - self.H, (0.5, r_old + 7 * self.D))
+        s = self._collect_claude(collector, now)
+        # 0.5% + 50M / 1000M = 5.5% used (the old fixed 700M cap would give ~7.6%)
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 94.5, places=2)
+
+    def test_calibration_persists_to_state_file(self) -> None:
+        now = time.time()
+        state = self.home / "quota_state.json"
+        self._claude_session([(now - self.D, "a", 100_000_000)])
+        self._claude_json(now - self.H, (10.0, now + 3 * self.D))
+        self._collect_claude(collectors.UsageCollector(home=self.home, state_path=state), now)
+        saved = json.loads(state.read_text(encoding="utf-8"))["calibrated_caps"]
+        self.assertAlmostEqual(saved["claude:7d"]["cap"], 1e9, delta=1.0)
+        reloaded = collectors.UsageCollector(home=self.home, state_path=state)
+        self.assertIn("claude:7d", reloaded._cap_store)
+
+    def test_missing_fetched_at_is_an_estimate_not_live(self) -> None:
+        now = time.time()
+        self._claude_session([(now - self.D, "a", 100_000_000), (now - 600, "b", 300_000_000)])
+        self._claude_json(None, (10.0, now + 3 * self.D))
+        import os
+
+        os.utime(self.home / ".claude.json", (now - self.H, now - self.H))
+        s = self._collect_claude(collectors.UsageCollector(home=self.home), now)
+        self.assertFalse(s.limit_7d_is_live)
+        # File time used as the reading time -> the 300M since then is projected (capped +25 pts).
+        self.assertLess(s.avail_7d_pct or 100.0, 90.0)
+
+    def test_codex_weekly_reported_as_primary_goes_to_weekly_bar(self) -> None:
+        now = time.time()
+        row = {
+            "type": "event_msg",
+            "timestamp": now - 60,
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {"primary": {"used_percent": 30.0, "window_minutes": 10080, "resets_in_seconds": 3 * self.D}},
+                "info": {"total_token_usage": {"input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100}},
+            },
+        }
+        self._write(".codex/sessions/rollout-11111111-2222-3333-4444-777777777777.jsonl", json.dumps(row) + "\n")
+        collector = collectors.UsageCollector(home=self.home)
+        with mock.patch.object(collector, "_find_orca_readings_path", return_value=None):
+            s = collector.collect_codex(now - 5 * self.H, now - 5 * self.H, now - 7 * self.D, now - 30 * self.D)
+        self.assertAlmostEqual(s.avail_7d_pct or 0.0, 70.0, places=1)
+        self.assertNotEqual(s.avail_5h_pct, 70.0)
 
 
 if __name__ == "__main__":

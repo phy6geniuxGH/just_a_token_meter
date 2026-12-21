@@ -355,6 +355,60 @@ def _compute_fixed_window(
     return block_tokens, block_start, block_end
 
 
+# Calibration guards for server quota readings (see _calibrate_cap / _project_quota_reading).
+CALIB_MIN_USED_PCT = 5.0  # below this, integer-rounded server percentages are too coarse to calibrate
+CALIB_MIN_TOKENS = 1_000_000  # minimum local tokens inside the window at the reading
+CAP_FLOOR_FRACTION = 0.25  # calibrated capacity never drops below 25% of the default cap
+CALIB_MAX_AGE_SECS = 7 * 86400  # a stored calibration is reused for at most one week
+MAX_PROJECTED_RISE_PCT = 25.0  # without a fresh reading, estimates rise at most 25 points
+
+
+def _calibrate_cap(
+    events: list[tuple[float, int]],
+    window_secs: int,
+    rec_ts: float,
+    used_pct: float | None,
+    resets_at: float | None,
+    default_cap: float = 0.0,
+    prev_cap: float = 0.0,
+) -> tuple[float, float]:
+    """Estimates the token capacity of a quota window. Returns (cap, reliable_measurement).
+
+    Local logs only see this machine, while the server percentage also counts claude.ai web,
+    the desktop app, other PCs and cloud tasks. So `tokens_at_reading / used_fraction` is a
+    LOWER bound of the true capacity, and the largest recent reliable measurement is the best
+    estimate:
+    - reliable measurement (used >= 5% and >= 1M local tokens): cap = max(measured, prev_cap)
+    - otherwise: prev_cap if known, else a rough measurement (used >= 1%), else default_cap
+    - never below CAP_FLOOR_FRACTION * default_cap
+    `reliable_measurement` is the raw measured cap when reliable (to be stored), else 0.0.
+    """
+    measured = 0.0
+    reliable = 0.0
+    if used_pct is not None and rec_ts > 0.0 and used_pct >= 1.0:
+        start = (resets_at - window_secs) if resets_at is not None else rec_ts - window_secs
+        tok = sum(t for ts, t in events if start <= ts <= rec_ts)
+        if tok > 0:
+            measured = tok / (used_pct / 100.0)
+            if used_pct >= CALIB_MIN_USED_PCT and tok >= CALIB_MIN_TOKENS:
+                reliable = measured
+    if reliable > 0.0:
+        cap = max(reliable, prev_cap)
+    elif prev_cap > 0.0:
+        cap = prev_cap
+    elif measured > 0.0:
+        cap = measured
+    else:
+        cap = float(default_cap)
+    cap = max(cap, CAP_FLOOR_FRACTION * float(default_cap))
+    return cap, reliable
+
+
+def _bounded_estimate(value: float, base_pct: float) -> float:
+    """Caps an estimate at 100% and at MAX_PROJECTED_RISE_PCT above the last server value."""
+    return min(100.0, base_pct + MAX_PROJECTED_RISE_PCT, value)
+
+
 def _project_quota_reading(
     events: list[tuple[float, int]],
     window_secs: int,
@@ -362,56 +416,50 @@ def _project_quota_reading(
     rec_ts: float,
     used_pct: float | None,
     resets_at: float | None,
-    default_cap: int = 0,
+    cap: float = 0.0,
     recurring: bool = False,
     snap_hour: bool = False,
 ) -> tuple[float, float | None, bool, int] | None:
     """Projects a server quota reading (taken at `rec_ts`) onto `now_ts`.
 
     Returns (used_pct, resets_at, is_live, window_tokens), or None when nothing reliable can be said.
+    `cap` is the window's token capacity from `_calibrate_cap` (0 = unknown).
 
     - Reading still current, no local tokens since it was taken -> exact server value (live).
-    - Reading still current, local tokens since -> server value + delta / effective capacity (estimate).
+    - Reading still current, local tokens since -> server value + delta / cap (estimate).
     - Reading's window already reset (provider not re-polled yet) -> roll into the next window and
-      estimate from tokens used since the reset (0 tokens -> exactly 0% used).
-
-    The effective capacity is calibrated from the reading itself (tokens logged inside the window up
-    to `rec_ts` divided by the server used fraction), so cache-read heavy token counts no longer get
-    divided by a fixed default cap (the cause of the "~20% left" vs real "92% left" desync).
+      estimate from tokens used since the reset (0 tokens -> 0% used, still an estimate).
+    - A reading with an unknown time (`rec_ts <= 0`) is never shown as live.
+    - Estimates rise at most MAX_PROJECTED_RISE_PCT above the server value (0 after a reset).
     """
     if used_pct is None:
         return None
     used_pct = max(0.0, min(100.0, float(used_pct)))
+    exact_time = rec_ts > 0.0
 
     if resets_at is None:
         # No reset boundary known: trust the reading for at most one window length.
-        if rec_ts <= 0.0 or now_ts - rec_ts >= window_secs:
+        if not exact_time or now_ts - rec_ts >= window_secs:
             return None
         delta = sum(t for ts, t in events if ts > rec_ts)
         win_tok = sum(t for ts, t in events if ts >= rec_ts - window_secs)
         if delta == 0 or now_ts - rec_ts < 120:
             return used_pct, None, True, win_tok
-        if default_cap > 0:
-            return min(100.0, used_pct + delta / default_cap * 100.0), None, False, win_tok
+        if cap > 0.0:
+            return _bounded_estimate(used_pct + delta / cap * 100.0, used_pct), None, False, win_tok
         return used_pct, None, False, win_tok
 
     old_start = resets_at - window_secs
-    cap = float(default_cap)
-    if rec_ts > 0.0 and used_pct >= 1.0:
-        tok_at_reading = sum(t for ts, t in events if old_start <= ts <= rec_ts)
-        if tok_at_reading > 0:
-            cap = tok_at_reading / (used_pct / 100.0)
-
     if resets_at > now_ts:
         win_tok = sum(t for ts, t in events if ts >= old_start)
-        delta = sum(t for ts, t in events if ts >= old_start and rec_ts > 0.0 and ts > rec_ts)
-        if delta == 0 or (rec_ts > 0.0 and now_ts - rec_ts < 120):
-            return used_pct, resets_at, True, win_tok
+        delta = sum(t for ts, t in events if ts >= old_start and exact_time and ts > rec_ts)
+        if delta == 0 or (exact_time and now_ts - rec_ts < 120):
+            return used_pct, resets_at, exact_time, win_tok
         if cap <= 0.0:
             return used_pct, resets_at, False, win_tok
-        return min(100.0, used_pct + delta / cap * 100.0), resets_at, False, win_tok
+        return _bounded_estimate(used_pct + delta / cap * 100.0, used_pct), resets_at, False, win_tok
 
-    # Window already reset but the provider has not been re-polled yet.
+    # Window already reset but the provider has not been re-polled yet (an inference, not live).
     if recurring:
         k = int((now_ts - resets_at) // window_secs) + 1
         new_reset = resets_at + k * window_secs
@@ -423,15 +471,15 @@ def _project_quota_reading(
             if new_start is None or ts >= new_start + window_secs:
                 new_start = float((int(ts) // 3600) * 3600) if snap_hour else ts
         if new_start is None or new_start + window_secs <= now_ts:
-            return 0.0, None, True, 0
+            return 0.0, None, False, 0
         new_reset = new_start + window_secs
     count_from = max(new_start, resets_at)
     win_tok = sum(t for ts, t in events if ts >= count_from)
     if win_tok == 0:
-        return 0.0, new_reset, True, 0
+        return 0.0, new_reset, False, 0
     if cap <= 0.0:
         return None
-    return min(100.0, win_tok / cap * 100.0), new_reset, False, win_tok
+    return _bounded_estimate(win_tok / cap * 100.0, 0.0), new_reset, False, win_tok
 
 
 def _init_model_usage(agent: str) -> dict[str, int]:
@@ -475,9 +523,14 @@ class UsageCollector:
         self,
         home: pathlib.Path | None = None,
         custom_limits: dict[str, dict[str, int]] | None = None,
+        state_path: pathlib.Path | None = None,
     ) -> None:
         self.home = home or pathlib.Path.home()
         self.custom_limits = custom_limits or {}
+        # Last good capacity calibration per "agent:window" -> {"cap": tokens, "ts": reading time}.
+        # Persisted to `state_path` when given (the app passes quota_state.json); memory-only otherwise.
+        self.state_path = state_path
+        self._cap_store: dict[str, dict[str, float]] = self._load_cap_store()
         self._claude_cache = _FileCache()
         self._claude_meta_cache = _FileCache()
         self._orca_cache = _FileCache()
@@ -640,14 +693,26 @@ class UsageCollector:
             has_value = (summary.limit_5h_pct if win == "5h" else summary.limit_7d_pct) is not None
             if has_value and rec_ts <= existing_ts:
                 continue
-            proj = _project_quota_reading(
+            win_secs = 5 * 3600 if win == "5h" else 7 * 86400
+            cap = self._calibrated_cap(
+                summary.agent,
+                win,
                 evs,
-                5 * 3600 if win == "5h" else 7 * 86400,
+                win_secs,
                 now_ts,
                 rec_ts,
                 used_pct,
                 resets_at,
-                default_cap=cap_5h if win == "5h" else cap_7d,
+                cap_5h if win == "5h" else cap_7d,
+            )
+            proj = _project_quota_reading(
+                evs,
+                win_secs,
+                now_ts,
+                rec_ts,
+                used_pct,
+                resets_at,
+                cap=cap,
                 recurring=recurring_7d and win == "7d",
                 snap_hour=snap_hour,
             )
@@ -668,6 +733,64 @@ class UsageCollector:
                 summary.limit_7d_resets_at = r_at
                 if evs:
                     summary.window_7d_tokens = win_tok
+
+    def _load_cap_store(self) -> dict[str, dict[str, float]]:
+        if self.state_path is None:
+            return {}
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            caps = data.get("calibrated_caps") if isinstance(data, dict) else None
+            out: dict[str, dict[str, float]] = {}
+            if isinstance(caps, dict):
+                for key, entry in caps.items():
+                    if isinstance(entry, dict):
+                        cap = float(entry.get("cap") or 0.0)
+                        ts = float(entry.get("ts") or 0.0)
+                        if cap > 0.0 and ts > 0.0:
+                            out[str(key)] = {"cap": cap, "ts": ts}
+            return out
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_cap_store(self) -> None:
+        if self.state_path is None:
+            return
+        try:
+            tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+            tmp.write_text(json.dumps({"calibrated_caps": self._cap_store}, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    def _calibrated_cap(
+        self,
+        agent: str,
+        win: str,
+        events: list[tuple[float, int]],
+        window_secs: int,
+        now_ts: float,
+        rec_ts: float,
+        used_pct: float | None,
+        resets_at: float | None,
+        default_cap: float,
+    ) -> float:
+        """Capacity for one window, reusing and updating the stored last good calibration."""
+        key = f"{agent}:{win}"
+        entry = self._cap_store.get(key)
+        prev_cap = 0.0
+        if entry and now_ts - entry["ts"] < CALIB_MAX_AGE_SECS:
+            prev_cap = entry["cap"]
+        cap, measured = _calibrate_cap(
+            events, window_secs, rec_ts, used_pct, resets_at, default_cap=default_cap, prev_cap=prev_cap
+        )
+        # Store a reliable measurement only when it is the new best (largest) lower bound, so an
+        # older larger value keeps winning until it ages out after CALIB_MAX_AGE_SECS.
+        if measured > 0.0 and measured >= prev_cap:
+            new_entry = {"cap": measured, "ts": rec_ts}
+            if entry != new_entry:
+                self._cap_store[key] = new_entry
+                self._save_cap_store()
+        return cap
 
     def _get_caps(self, agent: str) -> tuple[int, int]:
         cfg = self.custom_limits.get(agent)
@@ -690,7 +813,12 @@ class UsageCollector:
             util = cuu.get("utilization") if isinstance(cuu, dict) else None
             if isinstance(util, dict):
                 fetched_ts = _parse_iso_timestamp(cuu.get("fetchedAtMs")) or 0.0
-                out: dict[str, Any] = {"fetched_ts": fetched_ts}
+                fetched_exact = fetched_ts > 0.0
+                if not fetched_exact:
+                    # No fetch time: use the file's modified time, an upper bound of the fetch time.
+                    # The reading is then never shown as live (see collect_claude).
+                    fetched_ts = path.stat().st_mtime
+                out: dict[str, Any] = {"fetched_ts": fetched_ts, "fetched_exact": fetched_exact}
                 for key in ("five_hour", "seven_day"):
                     w = util.get(key)
                     if isinstance(w, dict):
@@ -817,6 +945,7 @@ class UsageCollector:
         now_ts = time.time()
         cached_util = self._read_claude_cached_utilization()
         fetched_ts = float(cached_util.get("fetched_ts") or 0.0) if cached_util else 0.0
+        fetched_exact = bool(cached_util.get("fetched_exact", True)) if cached_util else False
         all_events: list[TokenEvent] = []
 
         for path in root.rglob("*.jsonl"):
@@ -868,13 +997,16 @@ class UsageCollector:
         base_5h_ts = 0.0
         base_7d_ts = 0.0
         if cached_util:
-            for key, win_secs, cap, recurring in (
-                ("five_hour", 5 * 3600, cap_5h, False),
-                ("seven_day", 7 * 86400, cap_7d, True),
+            for key, win, win_secs, default_cap, recurring in (
+                ("five_hour", "5h", 5 * 3600, cap_5h, False),
+                ("seven_day", "7d", 7 * 86400, cap_7d, True),
             ):
                 w = cached_util.get(key)
                 if not isinstance(w, dict) or not w.get("resets_at"):
                     continue
+                cap = self._calibrated_cap(
+                    "claude", win, evs, win_secs, now_ts, fetched_ts, w.get("pct"), w.get("resets_at"), default_cap
+                )
                 proj = _project_quota_reading(
                     evs,
                     win_secs,
@@ -882,13 +1014,14 @@ class UsageCollector:
                     fetched_ts,
                     w.get("pct"),
                     w.get("resets_at"),
-                    default_cap=cap,
+                    cap=cap,
                     recurring=recurring,
                     snap_hour=True,
                 )
                 if proj is None:
                     continue
                 used, r_at, live, win_tok = proj
+                live = live and fetched_exact
                 if key == "five_hour":
                     summary.limit_5h_pct = used
                     summary.avail_5h_pct = max(0.0, 100.0 - used)
@@ -1054,6 +1187,7 @@ class UsageCollector:
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
         latest_rl: tuple[float, dict[str, Any]] | None = None
+        rl_exact = False  # False when the reading time fell back to the file's modified time
         all_events: list[tuple[float, int]] = []
 
         for path in rollout_files:
@@ -1071,6 +1205,7 @@ class UsageCollector:
                         rl_read_ts = 0.0
                 if latest_rl is None or rl_read_ts > latest_rl[0]:
                     latest_rl = (rl_read_ts, rl)
+                    rl_exact = float(rl.get("_ts") or 0.0) > 0.0
 
             file_matched = False
             for ev in events:
@@ -1161,22 +1296,29 @@ class UsageCollector:
         if latest_rl is not None:
             rl_data = latest_rl[1]
             summary.tier = detect_openai_tier(self.home, rl_data)
-            for key, win_secs in (("primary", 5 * 3600), ("secondary", 7 * 86400)):
+            for key, default_secs in (("primary", 5 * 3600), ("secondary", 7 * 86400)):
                 win = rl_data.get(key)
                 if not isinstance(win, dict) or win.get("used_percent") is None:
                     continue
                 try:
                     used_raw = float(win["used_percent"])
-                    win_secs = int(float(win.get("window_minutes") or 0) * 60) or win_secs
+                    win_secs = int(float(win.get("window_minutes") or 0) * 60) or default_secs
                 except (TypeError, ValueError):
                     continue
-                proj = _project_quota_reading(
-                    all_events, win_secs, now_ts, rl_ts, used_raw, _rl_reset(win)
+                # Map by window length, not key name: some plans report the weekly window as
+                # "primary" (window_minutes = 10080), which must not land in the 5h bar.
+                is_5h = win_secs < 86400
+                tag = "5h" if is_5h else "7d"
+                r_at = _rl_reset(win)
+                cap = self._calibrated_cap(
+                    "codex", tag, all_events, win_secs, now_ts, rl_ts, used_raw, r_at, 0.0
                 )
+                proj = _project_quota_reading(all_events, win_secs, now_ts, rl_ts, used_raw, r_at, cap=cap)
                 if proj is None:
                     continue
                 used, r_at, live, win_tok = proj
-                if key == "primary":
+                live = live and rl_exact
+                if is_5h:
                     summary.limit_5h_pct = used
                     summary.avail_5h_pct = max(0.0, 100.0 - used)
                     summary.limit_5h_is_live = live

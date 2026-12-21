@@ -7,6 +7,8 @@ venv/
 
 # User-local runtime config & raw recordings
 config.json
+quota_state.json
+quota_state.json.tmp
 *.mp4
 
 # Local agent instructions & session logs (kept local only)

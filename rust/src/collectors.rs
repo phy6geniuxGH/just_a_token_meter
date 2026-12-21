@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -358,32 +359,99 @@ fn compute_fixed_window(
     }
 }
 
+// Calibration guards for server quota readings (mirror of collectors.py).
+/// Below this, integer-rounded server percentages are too coarse to calibrate.
+pub const CALIB_MIN_USED_PCT: f64 = 5.0;
+/// Minimum local tokens inside the window at the reading.
+pub const CALIB_MIN_TOKENS: u64 = 1_000_000;
+/// The calibrated capacity never drops below 25% of the default cap.
+pub const CAP_FLOOR_FRACTION: f64 = 0.25;
+/// A stored calibration is reused for at most one week.
+pub const CALIB_MAX_AGE_SECS: i64 = 7 * 86400;
+/// Without a fresh reading, estimates rise at most 25 points.
+pub const MAX_PROJECTED_RISE_PCT: f64 = 25.0;
+
+/// Estimates the token capacity of a quota window. Returns (cap, reliable_measurement).
+/// Local logs only see this machine while the server percentage also counts the web, the desktop
+/// app, other PCs and cloud tasks, so `tokens_at_reading / used_fraction` is a LOWER bound of the
+/// true capacity and the largest recent reliable measurement is the best estimate:
+/// - reliable measurement (used >= 5% and >= 1M local tokens): cap = max(measured, prev_cap)
+/// - otherwise: prev_cap if known, else a rough measurement (used >= 1%), else default_cap
+/// - never below CAP_FLOOR_FRACTION * default_cap
+/// `reliable_measurement` is the raw measured cap when reliable (to be stored), else 0.0.
+pub fn calibrate_cap(
+    events: &[(i64, u64)],
+    window_secs: i64,
+    rec_ts: i64,
+    used_pct: Option<f64>,
+    resets_at: Option<i64>,
+    default_cap: f64,
+    prev_cap: f64,
+) -> (f64, f64) {
+    let mut measured = 0.0;
+    let mut reliable = 0.0;
+    if let Some(pct) = used_pct {
+        if rec_ts > 0 && pct >= 1.0 {
+            let start = resets_at.map(|r| r - window_secs).unwrap_or(rec_ts - window_secs);
+            let tok: u64 = events
+                .iter()
+                .filter(|(ts, _)| *ts >= start && *ts <= rec_ts)
+                .map(|(_, t)| *t)
+                .sum();
+            if tok > 0 {
+                measured = tok as f64 / (pct / 100.0);
+                if pct >= CALIB_MIN_USED_PCT && tok >= CALIB_MIN_TOKENS {
+                    reliable = measured;
+                }
+            }
+        }
+    }
+    let cap = if reliable > 0.0 {
+        reliable.max(prev_cap)
+    } else if prev_cap > 0.0 {
+        prev_cap
+    } else if measured > 0.0 {
+        measured
+    } else {
+        default_cap
+    };
+    (cap.max(CAP_FLOOR_FRACTION * default_cap), reliable)
+}
+
+/// Caps an estimate at 100% and at MAX_PROJECTED_RISE_PCT above the last server value.
+fn bounded_estimate(value: f64, base_pct: f64) -> f64 {
+    value.min(100.0).min(base_pct + MAX_PROJECTED_RISE_PCT)
+}
+
 /// Projects a server quota reading (taken at `rec_ts`) onto `now_ts`.
-/// Returns (used_pct, resets_at, is_live, window_tokens). Mirrors Python `_project_quota_reading`:
+/// Returns (used_pct, resets_at, is_live, window_tokens). Mirrors Python `_project_quota_reading`.
+/// `cap` is the window's token capacity from `calibrate_cap` (0 = unknown).
 /// - current window, no tokens since the reading -> exact server value (live)
-/// - current window, tokens since -> server value + delta / calibrated capacity (estimate)
+/// - current window, tokens since -> server value + delta / cap (estimate)
 /// - window already reset but not re-polled -> roll forward, estimate from tokens since reset
-/// The capacity is calibrated from the reading itself (tokens in window up to `rec_ts` / used
-/// fraction) instead of a fixed default cap, which cache-read heavy logs badly overshoot.
+///   (0 tokens -> 0% used, still an estimate)
+/// - a reading with an unknown time (`rec_ts <= 0`) is never shown as live
+/// - estimates rise at most MAX_PROJECTED_RISE_PCT above the server value (0 after a reset)
 #[allow(clippy::too_many_arguments)]
-fn project_quota_reading(
+pub fn project_quota_reading(
     events: &[(i64, u64)],
     window_secs: i64,
     now_ts: i64,
     rec_ts: i64,
     used_pct: Option<f64>,
     resets_at: Option<i64>,
-    default_cap: f64,
+    cap: f64,
     recurring: bool,
     snap_hour: bool,
 ) -> Option<(f64, Option<i64>, bool, u64)> {
     let used_pct = used_pct?.clamp(0.0, 100.0);
+    let exact_time = rec_ts > 0;
     let sum_where = |f: &dyn Fn(i64) -> bool| -> u64 {
         events.iter().filter(|(ts, _)| f(*ts)).map(|(_, t)| *t).sum()
     };
 
     let Some(resets_at) = resets_at else {
-        if rec_ts <= 0 || now_ts - rec_ts >= window_secs {
+        if !exact_time || now_ts - rec_ts >= window_secs {
             return None;
         }
         let delta = sum_where(&|ts| ts > rec_ts);
@@ -391,36 +459,28 @@ fn project_quota_reading(
         if delta == 0 || now_ts - rec_ts < 120 {
             return Some((used_pct, None, true, win_tok));
         }
-        if default_cap > 0.0 {
-            let used = (used_pct + delta as f64 / default_cap * 100.0).min(100.0);
+        if cap > 0.0 {
+            let used = bounded_estimate(used_pct + delta as f64 / cap * 100.0, used_pct);
             return Some((used, None, false, win_tok));
         }
         return Some((used_pct, None, false, win_tok));
     };
 
     let old_start = resets_at - window_secs;
-    let mut cap = default_cap;
-    if rec_ts > 0 && used_pct >= 1.0 {
-        let tok_at_reading = sum_where(&|ts| ts >= old_start && ts <= rec_ts);
-        if tok_at_reading > 0 {
-            cap = tok_at_reading as f64 / (used_pct / 100.0);
-        }
-    }
-
     if resets_at > now_ts {
         let win_tok = sum_where(&|ts| ts >= old_start);
-        let delta = sum_where(&|ts| ts >= old_start && rec_ts > 0 && ts > rec_ts);
-        if delta == 0 || (rec_ts > 0 && now_ts - rec_ts < 120) {
-            return Some((used_pct, Some(resets_at), true, win_tok));
+        let delta = sum_where(&|ts| ts >= old_start && exact_time && ts > rec_ts);
+        if delta == 0 || (exact_time && now_ts - rec_ts < 120) {
+            return Some((used_pct, Some(resets_at), exact_time, win_tok));
         }
         if cap <= 0.0 {
             return Some((used_pct, Some(resets_at), false, win_tok));
         }
-        let used = (used_pct + delta as f64 / cap * 100.0).min(100.0);
+        let used = bounded_estimate(used_pct + delta as f64 / cap * 100.0, used_pct);
         return Some((used, Some(resets_at), false, win_tok));
     }
 
-    // Window already reset but the provider has not been re-polled yet.
+    // Window already reset but the provider has not been re-polled yet (an inference, not live).
     let (new_start, new_reset) = if recurring {
         let k = (now_ts - resets_at) / window_secs + 1;
         let nr = resets_at + k * window_secs;
@@ -440,18 +500,104 @@ fn project_quota_reading(
         }
         match start {
             Some(st) if st + window_secs > now_ts => (st, st + window_secs),
-            _ => return Some((0.0, None, true, 0)),
+            _ => return Some((0.0, None, false, 0)),
         }
     };
     let count_from = new_start.max(resets_at);
     let win_tok = sum_where(&|ts| ts >= count_from);
     if win_tok == 0 {
-        return Some((0.0, Some(new_reset), true, 0));
+        return Some((0.0, Some(new_reset), false, 0));
     }
     if cap <= 0.0 {
         return None;
     }
-    Some(((win_tok as f64 / cap * 100.0).min(100.0), Some(new_reset), false, win_tok))
+    Some((bounded_estimate(win_tok as f64 / cap * 100.0, 0.0), Some(new_reset), false, win_tok))
+}
+
+/// Last good capacity calibration per "agent:window" -> (cap tokens, reading time).
+/// Persisted to `<config dir>/token_meter/quota_state.json` (memory-only in tests).
+static CAP_STORE: Mutex<Option<HashMap<String, (f64, i64)>>> = Mutex::new(None);
+
+fn cap_store_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    dirs::config_dir().map(|d| d.join("token_meter").join("quota_state.json"))
+}
+
+fn load_cap_store() -> HashMap<String, (f64, i64)> {
+    let mut out = HashMap::new();
+    let Some(path) = cap_store_path() else {
+        return out;
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(caps) = v.get("calibrated_caps").and_then(Value::as_object) {
+        for (k, e) in caps {
+            let cap = e.get("cap").and_then(Value::as_f64).unwrap_or(0.0);
+            let ts = e.get("ts").and_then(Value::as_f64).unwrap_or(0.0) as i64;
+            if cap > 0.0 && ts > 0 {
+                out.insert(k.clone(), (cap, ts));
+            }
+        }
+    }
+    out
+}
+
+fn save_cap_store(store: &HashMap<String, (f64, i64)>) {
+    let Some(path) = cap_store_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let caps: serde_json::Map<String, Value> = store
+        .iter()
+        .map(|(k, (cap, ts))| (k.clone(), serde_json::json!({ "cap": cap, "ts": ts })))
+        .collect();
+    let body = serde_json::json!({ "calibrated_caps": caps });
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, serde_json::to_string_pretty(&body).unwrap_or_default()).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// Capacity for one window, reusing and updating the stored last good calibration.
+/// A reliable measurement is stored only when it is the new best (largest) lower bound, so an
+/// older larger value keeps winning until it ages out after CALIB_MAX_AGE_SECS.
+#[allow(clippy::too_many_arguments)]
+fn calibrated_cap(
+    agent: &str,
+    win: &str,
+    events: &[(i64, u64)],
+    window_secs: i64,
+    now_ts: i64,
+    rec_ts: i64,
+    used_pct: Option<f64>,
+    resets_at: Option<i64>,
+    default_cap: f64,
+) -> f64 {
+    let key = format!("{}:{}", agent, win);
+    let mut guard = CAP_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = guard.get_or_insert_with(load_cap_store);
+    let prev_cap = store
+        .get(&key)
+        .filter(|(_, ts)| now_ts - *ts < CALIB_MAX_AGE_SECS)
+        .map(|(c, _)| *c)
+        .unwrap_or(0.0);
+    let (cap, measured) = calibrate_cap(events, window_secs, rec_ts, used_pct, resets_at, default_cap, prev_cap);
+    if measured > 0.0 && measured >= prev_cap {
+        let new_entry = (measured, rec_ts);
+        if store.get(&key) != Some(&new_entry) {
+            store.insert(key, new_entry);
+            save_cap_store(store);
+        }
+    }
+    cap
 }
 
 struct CachedWindow {
@@ -461,17 +607,23 @@ struct CachedWindow {
 
 struct ClaudeCachedUtil {
     fetched_ts: i64,
+    /// False when `fetchedAtMs` was missing and the file's modified time stands in for it.
+    fetched_exact: bool,
     five_hour: Option<CachedWindow>,
     seven_day: Option<CachedWindow>,
 }
 
 fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
     let p = home.join(".claude.json");
-    let text = fs::read_to_string(p).ok()?;
+    let text = fs::read_to_string(&p).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     let cuu = v.get("cachedUsageUtilization")?;
     let util = cuu.get("utilization")?;
-    let fetched_ts = parse_ts(cuu.get("fetchedAtMs")).unwrap_or(0);
+    // No fetch time: use the file's modified time, an upper bound of the fetch time. The reading
+    // is then never shown as live (see collect_claude).
+    let exact_ts = parse_ts(cuu.get("fetchedAtMs")).filter(|t| *t > 0);
+    let fetched_exact = exact_ts.is_some();
+    let fetched_ts = exact_ts.unwrap_or_else(|| file_mtime(&p));
     let parse_win = |k: &str| -> Option<CachedWindow> {
         let w = util.get(k)?;
         if !w.is_object() {
@@ -486,6 +638,7 @@ fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
     };
     Some(ClaudeCachedUtil {
         fetched_ts,
+        fetched_exact,
         five_hour: parse_win("five_hour"),
         seven_day: parse_win("seven_day"),
     })
@@ -511,6 +664,7 @@ fn collect_claude(
     let now_ts = Utc::now().timestamp();
     let cached_util = read_claude_cached_utilization(home);
     let fetched_ts = cached_util.as_ref().map(|c| c.fetched_ts).unwrap_or(0);
+    let fetched_exact = cached_util.as_ref().map(|c| c.fetched_exact).unwrap_or(false);
 
     let root = home.join(".claude").join("projects");
     if root.exists() {
@@ -599,16 +753,20 @@ fn collect_claude(
             if w.resets_at.is_none() {
                 continue;
             }
-            let (win_secs, cap, recurring) = if is_5h {
-                (5 * 3600, caps.claude_5h_m * 1_000_000.0, false)
+            let (tag, win_secs, default_cap, recurring) = if is_5h {
+                ("5h", 5 * 3600, caps.claude_5h_m * 1_000_000.0, false)
             } else {
-                (7 * 86400, caps.claude_7d_m * 1_000_000.0, true)
+                ("7d", 7 * 86400, caps.claude_7d_m * 1_000_000.0, true)
             };
+            let cap = calibrated_cap(
+                "claude", tag, &all_events, win_secs, now_ts, fetched_ts, w.pct, w.resets_at, default_cap,
+            );
             let Some((used, r_at, live, win_tok)) = project_quota_reading(
                 &all_events, win_secs, now_ts, fetched_ts, w.pct, w.resets_at, cap, recurring, true,
             ) else {
                 continue;
             };
+            let live = live && fetched_exact;
             let avail = Some((100.0 - used).clamp(0.0, 100.0) as f32);
             if is_5h {
                 avail_5h_pct = avail;
@@ -726,8 +884,13 @@ fn collect_openai(
                 if let Some(rl) = payload.get("rate_limits") {
                     if rl.get("primary").is_some() || rl.get("secondary").is_some() {
                         // Remember when the reading was taken (resets_in_seconds + projection).
-                        let rl_ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
-                        file_rl = Some((rl_ts, rl.clone()));
+                        let exact = parse_ts(v.get("timestamp"));
+                        let rl_ts = exact.unwrap_or(mtime);
+                        let mut rl = rl.clone();
+                        if let Some(obj) = rl.as_object_mut() {
+                            obj.insert("_exact".into(), Value::Bool(exact.is_some()));
+                        }
+                        file_rl = Some((rl_ts, rl));
                     }
                 }
                 let Some(tot_obj) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
@@ -831,7 +994,8 @@ fn collect_openai(
     let mut base_5h_ts = 0i64;
     let mut base_7d_ts = 0i64;
     if let Some((_, rl)) = latest_rl {
-        for (is_5h, key, default_secs) in [(true, "primary", 5 * 3600), (false, "secondary", 7 * 86400)] {
+        let rl_exact = rl.get("_exact").and_then(Value::as_bool).unwrap_or(false);
+        for (key, default_secs) in [("primary", 5 * 3600), ("secondary", 7 * 86400)] {
             let Some(win) = rl.get(key) else { continue };
             let Some(used) = win.get("used_percent").and_then(Value::as_f64) else {
                 continue;
@@ -842,17 +1006,23 @@ fn collect_openai(
                 .map(|m| (m * 60.0) as i64)
                 .filter(|s| *s > 0)
                 .unwrap_or(default_secs);
+            // Map by window length, not key name: some plans report the weekly window as
+            // "primary" (window_minutes = 10080), which must not land in the 5h bar.
+            let is_5h = win_secs < 86400;
             let r_at = parse_ts(win.get("resets_at")).or_else(|| {
                 win.get("resets_in_seconds")
                     .and_then(Value::as_f64)
                     .filter(|_| rl_ts > 0)
                     .map(|secs| rl_ts + secs as i64)
             });
+            let tag = if is_5h { "5h" } else { "7d" };
+            let cap = calibrated_cap("codex", tag, &all_events, win_secs, now_ts, rl_ts, Some(used), r_at, 0.0);
             let Some((u, r, live, win_tok)) = project_quota_reading(
-                &all_events, win_secs, now_ts, rl_ts, Some(used), r_at, 0.0, false, false,
+                &all_events, win_secs, now_ts, rl_ts, Some(used), r_at, cap, false, false,
             ) else {
                 continue;
             };
+            let live = live && rl_exact;
             let avail = Some((100.0 - u).clamp(0.0, 100.0) as f32);
             if is_5h {
                 avail_5h = avail;
@@ -1205,14 +1375,26 @@ fn apply_live_overrides(
         if base_ts > 0 && rd.rec_ts <= base_ts {
             continue;
         }
-        let Some((used, r_at, live, win_tok)) = project_quota_reading(
+        let win_secs = if is_5h { 5 * 3600 } else { 7 * 86400 };
+        let cap = calibrated_cap(
+            &summary.agent,
+            if is_5h { "5h" } else { "7d" },
             events,
-            if is_5h { 5 * 3600 } else { 7 * 86400 },
+            win_secs,
             now_ts,
             rd.rec_ts,
             Some(rd.used_pct),
             rd.resets_at,
             if is_5h { default_caps.0 } else { default_caps.1 },
+        );
+        let Some((used, r_at, live, win_tok)) = project_quota_reading(
+            events,
+            win_secs,
+            now_ts,
+            rd.rec_ts,
+            Some(rd.used_pct),
+            rd.resets_at,
+            cap,
             recurring_7d && !is_5h,
             snap_hour,
         ) else {
@@ -1267,7 +1449,7 @@ pub fn collect_all(
 
 #[cfg(test)]
 mod quota_projection_tests {
-    use super::project_quota_reading;
+    use super::{calibrate_cap, project_quota_reading};
 
     const H: i64 = 3600;
     const D: i64 = 86400;
@@ -1277,8 +1459,10 @@ mod quota_projection_tests {
         let now = 1_800_000_000i64;
         let r_old = now - 2 * D;
         let events = vec![(r_old - 3 * D, 600_000_000u64), (now - D, 80_000_000u64)];
+        let (cap, measured) = calibrate_cap(&events, 7 * D, r_old - H, Some(60.0), Some(r_old), 700e6, 0.0);
+        assert!((cap - 1e9).abs() < 1.0 && (measured - 1e9).abs() < 1.0);
         let (used, r_at, live, tok) = project_quota_reading(
-            &events, 7 * D, now, r_old - H, Some(60.0), Some(r_old), 700e6, true, true,
+            &events, 7 * D, now, r_old - H, Some(60.0), Some(r_old), cap, true, true,
         )
         .unwrap();
         assert!((used - 8.0).abs() < 1e-6);
@@ -1291,8 +1475,9 @@ mod quota_projection_tests {
     fn stale_reading_uses_calibrated_delta() {
         let now = 1_800_000_000i64;
         let events = vec![(now - D, 100_000_000u64), (now - 600, 50_000_000u64)];
+        let (cap, _) = calibrate_cap(&events, 7 * D, now - H, Some(10.0), Some(now + 5 * D), 700e6, 0.0);
         let (used, _, live, _) = project_quota_reading(
-            &events, 7 * D, now, now - H, Some(10.0), Some(now + 5 * D), 700e6, true, true,
+            &events, 7 * D, now, now - H, Some(10.0), Some(now + 5 * D), cap, true, true,
         )
         .unwrap();
         assert!((used - 15.0).abs() < 1e-6);
@@ -1300,7 +1485,7 @@ mod quota_projection_tests {
     }
 
     #[test]
-    fn expired_5h_without_new_tokens_is_full() {
+    fn expired_5h_without_new_tokens_is_full_but_an_estimate() {
         let now = 1_800_000_000i64;
         let events = vec![(now - 4 * H, 20_000_000u64)];
         let (used, r_at, live, tok) = project_quota_reading(
@@ -1309,7 +1494,7 @@ mod quota_projection_tests {
         .unwrap();
         assert_eq!(used, 0.0);
         assert_eq!(r_at, None);
-        assert!(live);
+        assert!(!live);
         assert_eq!(tok, 0);
     }
 
@@ -1317,5 +1502,51 @@ mod quota_projection_tests {
     fn reading_without_reset_expires_after_one_window() {
         let now = 1_800_000_000i64;
         assert!(project_quota_reading(&[], 5 * H, now, now - 6 * H, Some(70.0), None, 0.0, false, false).is_none());
+    }
+
+    // Same cases as Python TestCalibrationGuards.test_calibrate_cap_rules.
+    #[test]
+    fn calibrate_cap_rules() {
+        let ev = vec![(1000i64, 2_000_000u64)];
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(10.0), Some(3000), 0.0, 0.0), (20e6, 20e6));
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(10.0), Some(3000), 0.0, 50e6), (50e6, 20e6));
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(2.0), Some(3000), 0.0, 50e6), (50e6, 0.0));
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(2.0), Some(3000), 0.0, 0.0), (100e6, 0.0));
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(0.5), Some(3000), 700e6, 0.0), (700e6, 0.0));
+        assert_eq!(calibrate_cap(&ev, 5000, 2000, Some(40.0), Some(3000), 700e6, 0.0), (175e6, 5e6));
+    }
+
+    #[test]
+    fn off_machine_usage_does_not_collapse_bar() {
+        // 40% used on the server but only 1M tokens logged here; 2M local tokens since.
+        let now = 1_800_000_000i64;
+        let events = vec![(now - 2 * D, 1_000_000u64), (now - 600, 2_000_000u64)];
+        let (cap, _) = calibrate_cap(&events, 7 * D, now - H, Some(40.0), Some(now + 3 * D), 700e6, 0.0);
+        let (used, _, live, _) = project_quota_reading(
+            &events, 7 * D, now, now - H, Some(40.0), Some(now + 3 * D), cap, true, true,
+        )
+        .unwrap();
+        assert!((used - (40.0 + 2.0 / 1.75)).abs() < 1e-6);
+        assert!(!live);
+    }
+
+    #[test]
+    fn projection_rise_is_limited_to_25_points() {
+        let now = 1_800_000_000i64;
+        let events = vec![(now - H, 1_000_000u64), (now - 60, 500_000_000u64)];
+        let (used, _, live, _) =
+            project_quota_reading(&events, 7 * D, now, now - 1800, Some(10.0), Some(now + D), 10e6, false, false)
+                .unwrap();
+        assert!((used - 35.0).abs() < 1e-9);
+        assert!(!live);
+    }
+
+    #[test]
+    fn reading_without_time_is_never_live() {
+        let now = 1_800_000_000i64;
+        let (used, _, live, _) =
+            project_quota_reading(&[], 5 * H, now, 0, Some(30.0), Some(now + H), 0.0, false, false).unwrap();
+        assert_eq!(used, 30.0);
+        assert!(!live);
     }
 }
