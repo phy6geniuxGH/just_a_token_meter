@@ -1,0 +1,18 @@
+{
+  "description": "msg_1 is copied into a second file (resumed session) and must count once. Weekly: 100M at 10% -> cap 1000M, +50M since = 15% used. 5h: no local tokens before the reading -> default 110M cap, +50M would be +45 points, limited to +25.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "claude": {
+      "total_tokens": 150000000,
+      "window_5h_tokens": 50000000,
+      "window_7d_tokens": 150000000,
+      "avail_5h_pct": 55.0,
+      "avail_7d_pct": 85.0,
+      "live_5h": false,
+      "live_7d": false,
+      "resets_5h_at": 1800007200,
+      "resets_7d_at": 1800259200
+    }
+  }
+}

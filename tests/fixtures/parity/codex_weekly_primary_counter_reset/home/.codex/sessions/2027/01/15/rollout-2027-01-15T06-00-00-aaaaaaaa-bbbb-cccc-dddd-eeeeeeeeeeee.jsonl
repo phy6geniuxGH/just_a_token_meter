@@ -1,0 +1,5 @@
+{"type": "turn_context", "timestamp": "2027-01-15T05:00:00Z", "payload": {"model": "gpt-5-codex"}}
+{"type": "event_msg", "timestamp": "2027-01-15T06:00:00Z", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 900, "output_tokens": 100, "total_tokens": 1000}}}}
+{"type": "event_msg", "timestamp": "2027-01-15T07:00:00Z", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 2700, "output_tokens": 300, "total_tokens": 3000}}}}
+{"type": "event_msg", "timestamp": "2027-01-15T07:30:00Z", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 450, "output_tokens": 50, "total_tokens": 500}}}}
+{"type": "event_msg", "timestamp": "2027-01-15T07:45:00", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 1350, "output_tokens": 150, "total_tokens": 1500}}, "rate_limits": {"plan_type": "plus", "primary": {"used_percent": 30.0, "window_minutes": 10080, "resets_in_seconds": 259200}}}}

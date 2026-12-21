@@ -41,6 +41,17 @@ from collectors import (
     format_tokens,
 )
 from icons import draw_provider_logo
+from status_logic import (  # noqa: F401 - re-exported for compatibility
+    _join_names,
+    _parse_version_tuple,
+    compute_burn_eta_minutes,
+    compute_mascot_eye_mood,
+    compute_quota_status_message,
+    compute_weekly_pace_guardrail,
+    format_eta_mins,
+    is_recently_refreshed_5h,
+    select_best_provider,
+)
 from tray import SystemTrayIcon
 from themes import (
     ANIMATION_STYLE_LABELS,
@@ -80,19 +91,10 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.13.2"
+APP_VERSION = "0.1.14.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
-
-
-def _parse_version_tuple(tag: str) -> tuple[int, ...]:
-    nums: list[int] = []
-    for part in str(tag or "").strip().lstrip("vV").split("."):
-        digits = "".join(ch for ch in part if ch.isdigit())
-        if digits:
-            nums.append(int(digits))
-    return tuple(nums)
 
 
 def check_latest_release() -> tuple[str | None, str | None]:
@@ -119,55 +121,6 @@ WARN_RED = "#EF4444"
 WARN_RED_DIM = "#7F1D1D"
 COLORBLIND_WARN_RED_DIM = "#6E2C00"
 
-
-def _join_names(names: list[str]) -> str:
-    if len(names) == 1:
-        return names[0]
-    if len(names) == 2:
-        return f"{names[0]} and {names[1]}"
-    return ", ".join(names[:-1]) + f", and {names[-1]}"
-
-
-def compute_quota_status_message(
-    provider_avails: list[tuple[str, float]],
-    recently_refreshed: list[str] | None = None,
-) -> tuple[str, str]:
-    """Returns (coding_font_message, level) from [(display_name, avail_5h_pct), ...] of visible providers."""
-    refreshed = [n for n in (recently_refreshed or []) if n]
-    if not provider_avails:
-        if refreshed:
-            return (f"{_join_names(refreshed)} has just refreshed — ready to use!", "refreshed")
-        return ("Let's build", "high")
-
-    low_names = [name for name, pct in provider_avails if pct < 20.0]
-    if low_names:
-        if len(provider_avails) >= 2 and len(low_names) == len(provider_avails):
-            who = "All"
-        else:
-            who = _join_names(low_names)
-        alt_refreshed = [n for n in refreshed if n not in low_names]
-        if alt_refreshed:
-            return (
-                f"{who} near depletion — {_join_names(alt_refreshed)} just refreshed, switch over!",
-                "critical",
-            )
-        return (f"{who} tokens near depletion. Wrap things up!", "critical")
-
-    if refreshed:
-        if len(provider_avails) >= 2 and len(refreshed) >= len(provider_avails):
-            return ("All quotas just refreshed to 100% — let's build!", "refreshed")
-        if len(refreshed) == 1:
-            return (f"{refreshed[0]} has just refreshed to 100% — ready to use!", "refreshed")
-        return (f"{_join_names(refreshed)} just refreshed to 100% — ready to use!", "refreshed")
-
-    min_avail_5h = min(pct for _, pct in provider_avails)
-    if min_avail_5h > 90.0:
-        return ("Let's build", "high")
-    if min_avail_5h > 75.0:
-        return ("build more", "good")
-    if min_avail_5h > 50.0:
-        return ("We still got millage!", "mid")
-    return ("We can still get through this", "low")
 
 OPACITY_STEPS = (0.96, 0.88, 0.76)
 REFRESH_OPTIONS_MS = (2000, 3000, 5000, 10000)
@@ -480,133 +433,6 @@ class HoverTooltip:
 
 def attach_tooltip(widget: tk.Widget, text: str) -> HoverTooltip:
     return HoverTooltip(widget, text)
-
-
-def is_recently_refreshed_5h(
-    avail_5h_pct: float | None,
-    resets_5h_at: float | None,
-    now_ts: float,
-    prev_avail: float | None = None,
-    prev_reset: float | None = None,
-    last_refreshed_at: float | None = None,
-) -> tuple[bool, float | None]:
-    """Determines whether a provider's 5h quota recently refreshed to 100%.
-
-    Returns (is_refreshed, updated_refreshed_timestamp).
-    """
-    if avail_5h_pct is None:
-        return (False, None)
-    avail = max(0.0, min(100.0, float(avail_5h_pct)))
-    if avail < 95.0:
-        return (False, None)
-
-    refreshed_ts = last_refreshed_at
-    if avail >= 99.5:
-        jumped_up = prev_avail is not None and prev_avail < 95.0
-        window_rolled = (
-            prev_reset is not None
-            and resets_5h_at is not None
-            and (resets_5h_at - prev_reset) > 60.0
-        )
-        just_started_window = (
-            resets_5h_at is not None
-            and 16800.0 <= (resets_5h_at - now_ts) <= 18300.0
-        )
-        if jumped_up or window_rolled or (just_started_window and refreshed_ts is None):
-            refreshed_ts = now_ts
-
-    if refreshed_ts is not None and (now_ts - refreshed_ts) <= 900.0:
-        return (True, refreshed_ts)
-    if (
-        avail >= 99.5
-        and resets_5h_at is not None
-        and 16800.0 <= (resets_5h_at - now_ts) <= 18300.0
-    ):
-        return (True, refreshed_ts or now_ts)
-    return (False, None)
-
-
-def format_eta_mins(mins: float) -> str:
-    m = max(1, int(round(mins)))
-    if m >= 60:
-        return f"~{m // 60}h{m % 60:02d}m"
-    return f"~{m}m"
-
-
-def compute_burn_eta_minutes(
-    samples: list[tuple[float, float]], now_ts: float
-) -> float | None:
-    """Computes minutes until 0% 5h quota from the last 15-30m of (ts, avail_pct) samples."""
-    recent = [(t, p) for (t, p) in samples if (now_ts - t) <= 1800.0]
-    if len(recent) < 2:
-        return None
-    t0, p0 = recent[0]
-    t1, p1 = recent[-1]
-    dt_min = (t1 - t0) / 60.0
-    if dt_min < 1.0:
-        return None
-    drop = p0 - p1
-    if drop <= 0.25 or p1 <= 0.0:
-        return None
-    rate_per_min = drop / dt_min
-    if rate_per_min <= 0.02:
-        return None
-    eta = p1 / rate_per_min
-    if eta > 600.0:
-        return None
-    return max(1.0, eta)
-
-
-def select_best_provider(summaries: list[AgentSummary]) -> str | None:
-    """Returns the agent key with the highest available 5h headroom among >= 2 visible providers."""
-    candidates = [s for s in summaries if s.avail_5h_pct is not None and s.avail_5h_pct > 0.0]
-    if len(candidates) < 2:
-        return None
-    best = max(
-        candidates,
-        key=lambda s: (
-            round(float(s.avail_5h_pct or 0.0), 1),
-            round(float(s.avail_7d_pct if s.avail_7d_pct is not None else -1.0), 1),
-            -int(s.window_5h_tokens),
-        ),
-    )
-    return best.agent
-
-
-def compute_weekly_pace_guardrail(
-    summary: AgentSummary, today_key: str, custom_7d_cap: int | None = None
-) -> float | None:
-    """Returns today's % of weekly quota if it exceeds 20% (>20%/day guardrail), else None."""
-    today_tok = int(summary.daily_tokens.get(today_key, 0) or 0)
-    if today_tok <= 0:
-        return None
-    cap_7d: float | None = None
-    if summary.avail_7d_pct is not None and summary.avail_7d_pct < 98.0 and summary.window_7d_tokens > 0:
-        used_frac = max(0.02, (100.0 - float(summary.avail_7d_pct)) / 100.0)
-        cap_7d = summary.window_7d_tokens / used_frac
-    elif custom_7d_cap and custom_7d_cap > 0:
-        cap_7d = float(custom_7d_cap)
-    if not cap_7d or cap_7d <= 0:
-        return None
-    pct = (today_tok / cap_7d) * 100.0
-    return pct if pct > 20.0 else None
-
-
-def compute_mascot_eye_mood(
-    summaries: list[AgentSummary],
-    refreshed_agents: set[str],
-    now_ts: float,
-    fast_burn: bool = False,
-) -> str:
-    """Computes micro-mascot eye mood: 'alert', 'refreshed', 'sleepy', or 'normal'."""
-    if any(s.avail_5h_pct is not None and s.avail_5h_pct < 20.0 for s in summaries) or fast_burn:
-        return "alert"
-    if any(s.agent in refreshed_agents for s in summaries):
-        return "refreshed"
-    latest_act = max((s.last_activity for s in summaries if s.last_activity is not None), default=None)
-    if latest_act is None or (now_ts - latest_act) > 1200.0:
-        return "sleepy"
-    return "normal"
 
 
 class WindowBarRow(tk.Frame):

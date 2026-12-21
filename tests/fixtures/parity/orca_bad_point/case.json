@@ -1,0 +1,15 @@
+{
+  "description": "One Orca point without a percentage is skipped on its own. The good Claude weekly reading (40% used, no tokens since) still applies and is live.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "claude": {
+      "total_tokens": 1000000,
+      "avail_7d_pct": 60.0,
+      "live_7d": true,
+      "resets_7d_at": 1800172800,
+      "avail_5h_pct": 100.0,
+      "live_5h": false
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "description": "Gemini CLI chat sessions are parsed (the Rust binary used to skip them). Without 'total', cached tokens are not added again: 1000 + 200 + 50 = 1250, plus 400.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "gemini": {
+      "total_tokens": 1650,
+      "window_5h_tokens": 1650,
+      "window_7d_tokens": 1650,
+      "resets_5h_at": 1800017000,
+      "resets_7d_at": 1800603800
+    }
+  }
+}

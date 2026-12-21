@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "series": {
+    "local|codex|x|weekly": {
+      "windowMinutes": 10080,
+      "points": [
+        [
+          "2027-01-15T07:59:00Z",
+          null,
+          "2027-01-16T08:00:00Z"
+        ]
+      ]
+    },
+    "local|claude|x|weekly": {
+      "windowMinutes": 10080,
+      "points": [
+        [
+          "2027-01-15T07:50:00Z",
+          40.0,
+          "2027-01-17T08:00:00Z"
+        ]
+      ]
+    }
+  }
+}

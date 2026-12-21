@@ -25,27 +25,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install tkinter and Linux GUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y python3-tk libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
-
-      - name: Python tests
-        run: python3 -m unittest discover -s tests -v
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-
-      - name: Rust tests
-        working-directory: rust
-        run: cargo test
+    # Same tests as every push (ci.yml); binaries build only if they pass.
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: test
