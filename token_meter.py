@@ -45,6 +45,13 @@ from collectors import (
     should_auto_sync_cli,
 )
 from icons import draw_provider_logo
+from panels import (
+    PANEL_BORDER_W,
+    PANEL_RADIUS,
+    SUB_PANEL_BORDER_W,
+    SUB_PANEL_RADIUS,
+    RoundedPanelBg,
+)
 from status_logic import (  # noqa: F401 - re-exported for compatibility
     _join_names,
     _parse_version_tuple,
@@ -52,7 +59,15 @@ from status_logic import (  # noqa: F401 - re-exported for compatibility
     compute_mascot_eye_mood,
     compute_quota_status_message,
     compute_weekly_pace_guardrail,
+    dock_edge_for,
+    docked_position,
+    peek_geometry,
+    REFRESH_IDLE_TOOLTIP,
+    REFRESH_MIN_SPIN_SECS,
+    REFRESH_SPINNER_FRAMES,
+    REFRESH_TIMEOUT_SECS,
     format_eta_mins,
+    format_manual_refresh_result,
     is_recently_refreshed_5h,
     select_best_provider,
 )
@@ -95,7 +110,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.14.3"
+APP_VERSION = "0.1.15.0"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -456,6 +471,23 @@ class HoverTooltip:
             self._tip_win = None
 
 
+APP_ICON_ICO = APP_DIR / "assets" / "token_meter.ico"
+APP_ICON_PNG = APP_DIR / "assets" / "token_meter.png"
+
+
+def apply_app_icon(root: tk.Tk) -> None:
+    """Sets the Token Meter icon for the window, taskbar and every later dialog (best effort)."""
+    try:
+        if sys.platform.startswith("win") and APP_ICON_ICO.exists():
+            root.iconbitmap(default=str(APP_ICON_ICO))
+        elif APP_ICON_PNG.exists():
+            img = tk.PhotoImage(file=str(APP_ICON_PNG))
+            root.iconphoto(True, img)
+            root._token_meter_icon = img  # type: ignore[attr-defined]  # keep a reference
+    except Exception:
+        log.debug("app icon not applied", exc_info=True)
+
+
 def attach_tooltip(widget: tk.Widget, text: str) -> HoverTooltip:
     return HoverTooltip(widget, text)
 
@@ -541,12 +573,20 @@ class WindowBarRow(tk.Frame):
         self.limits_frame = tk.Frame(
             self,
             bg=self._sub_bg,
-            highlightthickness=1,
-            highlightbackground=palette.card_border,
+            highlightthickness=0,
             padx=8,
             pady=5,
         )
         self.limits_frame.grid_columnconfigure(1, weight=1)
+        # Rounded sub-card (fill + border drawn behind the children, including the padding)
+        self._lim_panel = RoundedPanelBg(
+            self.limits_frame,
+            self._sub_bg,
+            palette.card_border,
+            self._row_bg,
+            SUB_PANEL_RADIUS,
+            SUB_PANEL_BORDER_W,
+        )
 
         self.lim_left = tk.Frame(self.limits_frame, bg=self._sub_bg, width=96, height=38)
         self.lim_left.grid(row=0, column=0, sticky="nsw", padx=(0, 8))
@@ -646,7 +686,7 @@ class WindowBarRow(tk.Frame):
         else:
             self.val_lbl.config(bg=row_bg, fg=palette.text_primary)
 
-        self.limits_frame.config(bg=self._sub_bg, highlightbackground=palette.card_border)
+        self._lim_panel.set_colors(fill=self._sub_bg, border=palette.card_border, outer=row_bg)
         self.lim_left.config(bg=self._sub_bg)
         self.lim_title_lbl.config(bg=self._sub_bg, fg=palette.text_secondary)
         self.lim_pct_row.config(bg=self._sub_bg)
@@ -666,7 +706,7 @@ class WindowBarRow(tk.Frame):
             self.classic_frame.config(bg=row_bg)
             self.tag_lbl.config(bg=row_bg)
             self.val_lbl.config(bg=row_bg)
-        self.limits_frame.config(highlightbackground=border_col)
+        self._lim_panel.set_colors(border=border_col, outer=row_bg)
 
     def set_flash_color(self, color: str) -> None:
         if not self._is_critical:
@@ -918,41 +958,6 @@ class WindowBarRow(tk.Frame):
         self._redraw()
 
 
-def draw_rounded_card_bg(
-    canvas: tk.Canvas,
-    w: int,
-    h: int,
-    radius: int,
-    fill_col: str,
-    border_col: str,
-    root_bg: str,
-) -> None:
-    """Draws a continuous, unbroken rounded card background & border (reinforced at curved corners)."""
-    if w < 10 or h < 10:
-        return
-    canvas.config(bg=root_bg)
-    canvas.delete("all")
-    r = max(4, min(radius, (w - 4) // 2, (h - 4) // 2))
-    x0, y0, x1, y1 = 1, 1, w - 2, h - 2
-    d = r * 2
-    # Exact circular rounded-rect fill (2 rects + 4 corner discs)
-    canvas.create_rectangle(x0 + r, y0, x1 - r, y1 + 1, fill=fill_col, outline="")
-    canvas.create_rectangle(x0, y0 + r, x1 + 1, y1 - r, fill=fill_col, outline="")
-    canvas.create_oval(x0, y0, x0 + d, y0 + d, fill=fill_col, outline="")
-    canvas.create_oval(x1 - d, y0, x1, y0 + d, fill=fill_col, outline="")
-    canvas.create_oval(x0, y1 - d, x0 + d, y1, fill=fill_col, outline="")
-    canvas.create_oval(x1 - d, y1 - d, x1, y1, fill=fill_col, outline="")
-    # Continuous unbroken border: crisp 1.2px straight sides + reinforced 1.8px rounded corner arcs
-    canvas.create_line(x0 + r, y0, x1 - r, y0, fill=border_col, width=1.2)
-    canvas.create_line(x0 + r, y1, x1 - r, y1, fill=border_col, width=1.2)
-    canvas.create_line(x0, y0 + r, x0, y1 - r, fill=border_col, width=1.2)
-    canvas.create_line(x1, y0 + r, x1, y1 - r, fill=border_col, width=1.2)
-    canvas.create_arc(x0, y0, x0 + d, y0 + d, start=90, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x1 - d, y0, x1, y0 + d, start=0, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x0, y1 - d, x0 + d, y1, start=180, extent=90, style="arc", outline=border_col, width=1.8)
-    canvas.create_arc(x1 - d, y1 - d, x1, y1, start=270, extent=90, style="arc", outline=border_col, width=1.8)
-
-
 def draw_bug_icon(canvas: tk.Canvas, fg: str, bg: str) -> None:
     """Draws a bold, unmistakable 16x16 vector bug icon for the top-bar Report Bug / Feedback button."""
     canvas.config(bg=bg)
@@ -1016,11 +1021,11 @@ class AgentCard(tk.Frame):
         self._model_chips: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
         self._is_refreshed: bool = False
 
-        # Continuous unbroken rounded card background & border canvas behind all children
-        self._bg_canvas = tk.Canvas(self, bg=palette.bg_root, highlightthickness=0, bd=0)
-        self._bg_canvas.place(x=0, y=0, relwidth=1.0, relheight=1.0)
-        tk.Widget.lower(self._bg_canvas)
-        self._bg_canvas.bind("<Configure>", self._on_bg_configure)
+        # Continuous rounded card background & border behind all children (covers the padding too)
+        self._panel = RoundedPanelBg(
+            self, palette.bg_card, palette.card_border, palette.bg_root, PANEL_RADIUS, PANEL_BORDER_W
+        )
+        self._bg_canvas = self._panel.canvas
 
         # Row 1: vector logo + provider name + tier pill + last activity | selected timeframe total
         self.top_row = tk.Frame(self, bg=palette.bg_card)
@@ -1154,26 +1159,10 @@ class AgentCard(tk.Frame):
 
         self._bind_interactive_tree(self)
 
-    def _on_bg_configure(self, event: tk.Event[Any]) -> None:
-        draw_rounded_card_bg(
-            self._bg_canvas,
-            event.width,
-            event.height,
-            8,
-            self._cur_bg,
-            self._cur_border,
-            self._palette.bg_root,
-        )
-
     def _redraw_card_frame(self, bg: str, border: str) -> None:
         self._cur_bg = bg
         self._cur_border = border
-        w = self._bg_canvas.winfo_width()
-        h = self._bg_canvas.winfo_height()
-        if w >= 10 and h >= 10:
-            draw_rounded_card_bg(
-                self._bg_canvas, w, h, 8, bg, border, self._palette.bg_root
-            )
+        self._panel.set_colors(fill=bg, border=border, outer=self._palette.bg_root)
 
     def _bind_interactive_tree(self, widget: tk.Widget) -> None:
         widget.bind("<Enter>", self._on_hover_enter, add="+")
@@ -1517,6 +1506,8 @@ class TokenMeterApp:
         self.edge_peek: bool = bool(self.cfg.get("edge_peek", False))
         self._docked_edge: str | None = None
         self._dock_full_x: int | None = None
+        # Full (x, y, w, h) to restore when a peek-hidden window is shown again
+        self._dock_full_geom: tuple[int, int, int, int] | None = None
         self._is_peeking_hidden: bool = False
         self._peek_hide_job: str | None = None
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
@@ -1524,6 +1515,13 @@ class TokenMeterApp:
         self._cli_sync_running: bool = False
         self._last_cli_sync_ts: float = 0.0
         self._cli_sync_job: str | None = None
+        # Header refresh button: "" (idle) -> "sync" -> "fetch" -> idle
+        self._manual_stage: str = ""
+        self._manual_started: float = 0.0
+        self._manual_synced: list[str] = []
+        self._manual_refetch_queued: bool = False
+        self._refresh_spin_job: str | None = None
+        self._refresh_spin_idx: int = 0
         self._update_checking: bool = False
         self._available_update_tag: str | None = None
         self._available_update_url: str = RELEASES_PAGE_URL
@@ -1552,6 +1550,7 @@ class TokenMeterApp:
 
         self.root = tk.Tk()
         self.root.title("Token Meter")
+        apply_app_icon(self.root)
         self.root.overrideredirect(True)
         self.root.configure(bg=self.palette.border)
         try:
@@ -1646,19 +1645,18 @@ class TokenMeterApp:
         x = self.root.winfo_x()
         y = self.root.winfo_y()
         w = max(340, self.root.winfo_width() or self.window_width)
+        h = max(1, self.root.winfo_height())
         self._is_peeking_hidden = False
         self._docked_edge = None
+        self._dock_full_geom = None
         if self.edge_peek:
-            wl, wt, wr, wb = get_work_area(self.root, point=(x + w // 2, y + 40))
-            if abs(x - wl) <= 24:
-                x = wl
-                self._docked_edge = "left"
+            work = get_work_area(self.root, point=(x + w // 2, y + min(40, h // 2)))
+            edge = dock_edge_for(x, y, w, h, work)
+            if edge:
+                x, y = docked_position(edge, x, y, w, h, work)
+                self._docked_edge = edge
                 self._dock_full_x = x
-                self.root.geometry(f"+{x}+{y}")
-            elif abs((x + w) - wr) <= 24:
-                x = wr - w
-                self._docked_edge = "right"
-                self._dock_full_x = x
+                self._dock_full_geom = (x, y, w, h)
                 self.root.geometry(f"+{x}+{y}")
         self.cfg["x"] = x
         self.cfg["y"] = y
@@ -1697,12 +1695,12 @@ class TokenMeterApp:
             rw, rh = self.root.winfo_width(), self.root.winfo_height()
             if rx <= px <= rx + rw and ry <= py <= ry + rh:
                 return
-            wl, _wt, wr, _wb = get_work_area(self.root, point=(rx + rw // 2, ry + 40))
-            peek_strip = 14
+            work = get_work_area(self.root, point=(rx + rw // 2, ry + min(40, rh // 2)))
             self._dock_full_x = rx
-            new_x = (wl - rw + peek_strip) if self._docked_edge == "left" else (wr - peek_strip)
+            self._dock_full_geom = (rx, ry, rw, rh)
+            nx, ny, nw, nh = peek_geometry(self._docked_edge, rx, ry, rw, rh, work)
             self._is_peeking_hidden = True
-            self.root.geometry(f"+{new_x}+{ry}")
+            self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
         except Exception:
             pass
 
@@ -1711,17 +1709,17 @@ class TokenMeterApp:
         if not self._is_peeking_hidden:
             return
         try:
-            ry = self.root.winfo_y()
-            rw = max(340, self.root.winfo_width() or self.window_width)
-            wl, _wt, wr, _wb = get_work_area(self.root)
-            if self._dock_full_x is not None:
-                nx = self._dock_full_x
-            elif self._docked_edge == "left":
-                nx = wl
-            else:
-                nx = wr - rw
             self._is_peeking_hidden = False
-            self.root.geometry(f"+{nx}+{ry}")
+            if self._dock_full_geom is not None:
+                fx, fy, fw, fh = self._dock_full_geom
+                self.root.geometry(f"{fw}x{fh}+{fx}+{fy}")
+            else:
+                rw = max(340, self.root.winfo_width() or self.window_width)
+                rh = max(1, self.root.winfo_height())
+                rx, ry = self.root.winfo_x(), self.root.winfo_y()
+                work = get_work_area(self.root)
+                nx, ny = docked_position(self._docked_edge or "", rx, ry, rw, rh, work)
+                self.root.geometry(f"+{nx}+{ny}")
         except Exception:
             self._is_peeking_hidden = False
 
@@ -2141,9 +2139,8 @@ class TokenMeterApp:
         self.viz_btn.pack(side="left")
         attach_tooltip(self.viz_btn, "Show or hide daily stacked bar chart & 3-month heatmap")
 
-        self.refresh_btn = self._make_icon_btn(
-            self.ctrl_frame, "↻", self.trigger_refresh, tooltip="Refresh usage now"
-        )
+        self.refresh_btn = self._make_icon_btn(self.ctrl_frame, "↻", self.manual_refresh)
+        self._refresh_tip = attach_tooltip(self.refresh_btn, REFRESH_IDLE_TOOLTIP)
         self.refresh_btn.pack(side="left")
 
         self.opacity_btn = self._make_icon_btn(
@@ -2395,7 +2392,7 @@ class TokenMeterApp:
         self.menu.add_command(label="Toggle Compact Mode", command=self._toggle_compact)
         self.menu.add_command(label="Toggle Always on Top", command=self._toggle_pin)
         self.menu.add_command(label="Cycle Opacity", command=self._cycle_opacity)
-        self.menu.add_command(label="Refresh Now", command=self.trigger_refresh)
+        self.menu.add_command(label="Refresh Now", command=self.manual_refresh)
         self.menu.add_command(
             label=f"Check for Updates (v{APP_VERSION})…",
             command=lambda: self._trigger_update_check(silent=False),
@@ -3176,10 +3173,22 @@ class TokenMeterApp:
             else:
                 h = min(work_h, natural_h)
 
+        if self._is_peeking_hidden and self._dock_full_geom is not None:
+            # Hidden peek strip: remember the new full size, leave the strip where it is
+            fx, fy, _fw, _fh = self._dock_full_geom
+            if self._docked_edge == "bottom":
+                fy = wb - h
+            self._dock_full_geom = (fx, fy, w, h)
+            self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+            return
         x = self.root.winfo_x()
         y = self.root.winfo_y()
+        if self.edge_peek and self._docked_edge in ("top", "bottom"):
+            # Stay flush with the docked edge (the bottom edge already sits above the taskbar)
+            y = wt if self._docked_edge == "top" else wb - h
+            self._dock_full_geom = (x, y, w, h)
         # Keep widget strictly within its current monitor's usable work area
-        if y + h > wb - 8:
+        elif y + h > wb - 8:
             y = max(wt + 4, wb - h - 8)
         elif y < wt:
             y = wt + 4
@@ -3775,6 +3784,71 @@ class TokenMeterApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def manual_refresh(self) -> None:
+        """Header ↻ / menu / tray refresh: sync live CLI quota, then re-read local logs."""
+        if self._manual_stage:
+            return
+        self._manual_stage = "sync"
+        self._manual_started = time.time()
+        self._manual_synced = []
+        self._manual_refetch_queued = False
+        self._refresh_spin_idx = 0
+        self._refresh_spin_tick()
+        # A sync already in flight will report through _on_cli_sync_done as well.
+        self._trigger_live_cli_sync()
+
+    def _on_cli_sync_done(self, synced: Any) -> None:
+        if self._manual_stage == "sync":
+            self._manual_synced = [k for k, ok in dict(synced or {}).items() if ok]
+            self._manual_stage = "fetch"
+            if self._is_fetching:
+                # The fetch in flight started before the sync finished; fetch once more after it.
+                self._manual_refetch_queued = True
+                return
+        self.trigger_refresh()
+
+    def _manual_after_data(self, error: str | None) -> None:
+        """Called after every data result; completes a pending header refresh."""
+        if self._manual_stage != "fetch" or self._is_fetching:
+            return
+        if self._manual_refetch_queued and error is None:
+            self._manual_refetch_queued = False
+            self.trigger_refresh()
+            return
+        self._manual_stage = "done"
+        delay_ms = int(max(0.0, REFRESH_MIN_SPIN_SECS - (time.time() - self._manual_started)) * 1000)
+        self.root.after(delay_ms, lambda: self._finish_manual_refresh(error))
+
+    def _refresh_spin_tick(self) -> None:
+        self._refresh_spin_job = None
+        if not self._manual_stage:
+            return
+        if time.time() - self._manual_started > REFRESH_TIMEOUT_SECS:
+            self._finish_manual_refresh("timed out")
+            return
+        frame = REFRESH_SPINNER_FRAMES[self._refresh_spin_idx % len(REFRESH_SPINNER_FRAMES)]
+        self._refresh_spin_idx += 1
+        self.refresh_btn.config(text=frame, fg=self.palette.accent_fg)
+        self._refresh_spin_job = self.root.after(120, self._refresh_spin_tick)
+
+    def _finish_manual_refresh(self, error: str | None) -> None:
+        if not self._manual_stage:
+            return
+        self._manual_stage = ""
+        self._manual_refetch_queued = False
+        if self._refresh_spin_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_spin_job)
+            except Exception:
+                pass
+            self._refresh_spin_job = None
+        status, tip = format_manual_refresh_result(
+            self._manual_synced, error, time.strftime("%H:%M:%S")
+        )
+        self.refresh_btn.config(text="↻", fg=self.palette.text_secondary)
+        self._refresh_tip.text = tip
+        self.status_lbl.config(text=status)
+
     def _arm_cli_sync_timer(self) -> None:
         if self._cli_sync_job is not None:
             try:
@@ -3806,11 +3880,14 @@ class TokenMeterApp:
         self.status_lbl.config(text="Syncing CLI quota…")
 
         def _worker() -> None:
+            synced: dict[str, bool] = {}
             try:
-                self.collector.sync_live_cli_quotas()
+                synced = self.collector.sync_live_cli_quotas()
+            except Exception:
+                log.exception("live CLI sync failed")
             finally:
                 self._cli_sync_running = False
-                self._result_queue.put(("__cli_sync_done__", None, None))
+                self._result_queue.put(("__cli_sync_done__", synced, None))  # type: ignore[arg-type]
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3871,7 +3948,7 @@ class TokenMeterApp:
             while True:
                 tf, summaries, err = self._result_queue.get_nowait()
                 if tf == "__cli_sync_done__":
-                    self.trigger_refresh()
+                    self._on_cli_sync_done(summaries)
                 elif tf == "__update_done__":
                     self._on_update_result(summaries)
                 elif tf == "__tray_show__":
@@ -3880,14 +3957,16 @@ class TokenMeterApp:
                     self._toggle_compact()
                     self._bring_to_front()
                 elif tf == "__tray_refresh__":
-                    self.trigger_refresh()
+                    self.manual_refresh()
                 elif tf == "__tray_quit__":
                     self._quit()
                     return
                 elif err is not None:
                     self._on_data_error(err)
+                    self._manual_after_data(err)
                 elif summaries is not None:
                     self._on_data_ready(tf, summaries)
+                    self._manual_after_data(None)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)

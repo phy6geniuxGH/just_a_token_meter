@@ -30,3 +30,10 @@ Thumbs.db
 
 # Release notes are drafted locally and published with `gh release create --notes-file`
 docs/release_notes/
+
+# Developer / agent-only material (kept local only)
+docs/DECISIONS.md
+docs/reviews/
+learning/
+graphify-out/
+.graphifyignore

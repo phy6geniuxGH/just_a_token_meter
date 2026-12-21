@@ -192,3 +192,94 @@ def compute_mascot_eye_mood(
     if latest_act is None or (now_ts - latest_act) > 1200.0:
         return "sleepy"
     return "normal"
+
+
+# Header refresh button (shared rule, mirrored in rust/src/main.rs)
+REFRESH_SPINNER_FRAMES: tuple[str, ...] = ("◐", "◓", "◑", "◒")
+REFRESH_MIN_SPIN_SECS: float = 0.6
+REFRESH_TIMEOUT_SECS: float = 30.0
+REFRESH_IDLE_TOOLTIP = "Refresh now: re-read local logs + sync live CLI quota"
+_SYNC_DISPLAY_NAMES = {"claude": "Claude", "codex": "OpenAI", "openai": "OpenAI", "gemini": "Google AI"}
+
+
+def format_manual_refresh_result(
+    synced_agents: list[str] | None, error: str | None, when_hms: str
+) -> tuple[str, str]:
+    """Returns (status_text, tooltip) after a header refresh click.
+
+    `synced_agents` lists agents whose live CLI quota was synced; `error` is set when the
+    refresh failed or timed out.
+    """
+    if error:
+        return ("Refresh failed", f"Refresh failed at {when_hms}: {error[:60]}\nClick to retry")
+    names = sorted({_SYNC_DISPLAY_NAMES.get(a, a) for a in (synced_agents or []) if a})
+    if names:
+        sync_part = "live quota synced: " + ", ".join(names)
+    else:
+        sync_part = "no live CLI quota (agy not found or no data)"
+    return (
+        f"Updated {when_hms}",
+        f"Updated {when_hms} · local logs re-read · {sync_part}\nClick to refresh again",
+    )
+
+
+# Edge snap + auto-hide peek (shared rule, mirrored in rust/src/main.rs)
+DOCK_SNAP_PX = 24
+PEEK_STRIP_PX = 14
+DOCK_EDGES = ("left", "right", "top", "bottom")
+
+
+def dock_edge_for(
+    x: int, y: int, w: int, h: int, work: tuple[int, int, int, int], threshold: int = DOCK_SNAP_PX
+) -> str | None:
+    """Monitor work-area edge (left/right/top/bottom) the window is within `threshold` px of.
+
+    The nearest edge wins near a corner; ties prefer left/right (the original behaviour).
+    `work` is (left, top, right, bottom) and already excludes the taskbar.
+    """
+    wl, wt, wr, wb = work
+    dists = {
+        "left": abs(x - wl),
+        "right": abs((x + w) - wr),
+        "top": abs(y - wt),
+        "bottom": abs((y + h) - wb),
+    }
+    best = min(DOCK_EDGES, key=lambda e: (dists[e], DOCK_EDGES.index(e)))
+    return best if dists[best] <= threshold else None
+
+
+def docked_position(
+    edge: str, x: int, y: int, w: int, h: int, work: tuple[int, int, int, int]
+) -> tuple[int, int]:
+    """Window position flush against `edge` (the other coordinate is kept)."""
+    wl, wt, wr, wb = work
+    if edge == "left":
+        return wl, y
+    if edge == "right":
+        return wr - w, y
+    if edge == "top":
+        return x, wt
+    if edge == "bottom":
+        return x, wb - h
+    return x, y
+
+
+def peek_geometry(
+    edge: str, x: int, y: int, w: int, h: int, work: tuple[int, int, int, int], strip: int = PEEK_STRIP_PX
+) -> tuple[int, int, int, int]:
+    """(x, y, w, h) of the hidden peek strip for a window docked to `edge`.
+
+    Left/right slide the window off-screen leaving `strip` px visible. Top/bottom collapse the
+    window to a `strip`-px-high band on that edge, so the bottom strip sits just above the
+    taskbar (the work area excludes it) and nothing spills onto a neighbouring monitor.
+    """
+    wl, wt, wr, wb = work
+    if edge == "left":
+        return wl - w + strip, y, w, h
+    if edge == "right":
+        return wr - strip, y, w, h
+    if edge == "top":
+        return x, wt, w, strip
+    if edge == "bottom":
+        return x, wb - strip, w, strip
+    return x, y, w, h

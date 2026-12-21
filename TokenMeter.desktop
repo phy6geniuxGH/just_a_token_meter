@@ -3,5 +3,7 @@ Type=Application
 Name=Token Meter
 Comment=Always-on-top CLI token meter for Claude, OpenAI, and Google AI
 Exec=python3 token_meter.py
+# Use an absolute path when installing this file to ~/.local/share/applications
+Icon=assets/token_meter.png
 Terminal=false
 Categories=Utility;Development;
