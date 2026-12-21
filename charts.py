@@ -13,6 +13,7 @@ from typing import Any
 
 from collectors import AgentSummary, format_tokens
 from icons import draw_provider_logo
+from panels import RoundedPanelBg
 from themes import ThemePalette, blend_hex, provider_color
 
 
@@ -40,11 +41,12 @@ class DailyStackedBarCard(tk.Frame):
         super().__init__(
             master,
             bg=palette.bg_card,
-            highlightthickness=1,
-            highlightbackground=palette.card_border,
+            highlightthickness=0,
             padx=9,
             pady=4,
         )
+        # Rounded panel fill + border behind the children (covers the padding too)
+        self._panel = RoundedPanelBg(self, palette.bg_card, palette.card_border, palette.bg_root)
         self._palette = palette
         self._summaries: list[AgentSummary] = []
         self._range_key: str = "7D"
@@ -192,7 +194,7 @@ class DailyStackedBarCard(tk.Frame):
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
-        self.config(bg=palette.bg_card, highlightbackground=palette.card_border)
+        self._panel.set_colors(fill=palette.bg_card, border=palette.card_border, outer=palette.bg_root)
         self.header.config(bg=palette.bg_card)
         self.title_lbl.config(bg=palette.bg_card, fg=palette.text_secondary)
         self.mode_wrap.config(bg=palette.bg_card)
@@ -602,11 +604,12 @@ class ActivityHeatmapCard(tk.Frame):
         super().__init__(
             master,
             bg=palette.bg_card,
-            highlightthickness=1,
-            highlightbackground=palette.card_border,
+            highlightthickness=0,
             padx=9,
             pady=4,
         )
+        # Rounded panel fill + border behind the children (covers the padding too)
+        self._panel = RoundedPanelBg(self, palette.bg_card, palette.card_border, palette.bg_root)
         self._palette = palette
         self._summaries: list[AgentSummary] = []
         self._filter_agent: str = "all"
@@ -786,7 +789,7 @@ class ActivityHeatmapCard(tk.Frame):
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
-        self.config(bg=palette.bg_card, highlightbackground=palette.card_border)
+        self._panel.set_colors(fill=palette.bg_card, border=palette.card_border, outer=palette.bg_root)
         self.header.config(bg=palette.bg_card)
         self.title_lbl.config(bg=palette.bg_card, fg=palette.text_secondary)
         self.toggle_row.config(bg=palette.bg_card)
