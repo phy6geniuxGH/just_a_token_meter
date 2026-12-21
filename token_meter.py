@@ -468,6 +468,23 @@ class HoverTooltip:
             self._tip_win = None
 
 
+APP_ICON_ICO = APP_DIR / "assets" / "token_meter.ico"
+APP_ICON_PNG = APP_DIR / "assets" / "token_meter.png"
+
+
+def apply_app_icon(root: tk.Tk) -> None:
+    """Sets the Token Meter icon for the window, taskbar and every later dialog (best effort)."""
+    try:
+        if sys.platform.startswith("win") and APP_ICON_ICO.exists():
+            root.iconbitmap(default=str(APP_ICON_ICO))
+        elif APP_ICON_PNG.exists():
+            img = tk.PhotoImage(file=str(APP_ICON_PNG))
+            root.iconphoto(True, img)
+            root._token_meter_icon = img  # type: ignore[attr-defined]  # keep a reference
+    except Exception:
+        log.debug("app icon not applied", exc_info=True)
+
+
 def attach_tooltip(widget: tk.Widget, text: str) -> HoverTooltip:
     return HoverTooltip(widget, text)
 
@@ -1528,6 +1545,7 @@ class TokenMeterApp:
 
         self.root = tk.Tk()
         self.root.title("Token Meter")
+        apply_app_icon(self.root)
         self.root.overrideredirect(True)
         self.root.configure(bg=self.palette.border)
         try:

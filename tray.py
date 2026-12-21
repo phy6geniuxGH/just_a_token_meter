@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from pathlib import Path
 from typing import Callable
 
 
@@ -139,6 +140,33 @@ class SystemTrayIcon:
                         pass
 
         threading.Thread(target=_worker, name="TokenMeterNotify", daemon=True).start()
+
+    def _load_app_hicon(self) -> int:
+        """Loads assets/token_meter.ico at the small-icon size (0 when missing)."""
+        ico = Path(__file__).resolve().parent / "assets" / "token_meter.ico"
+        if not ico.exists():
+            return 0
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
+            SM_CXSMICON, SM_CYSMICON = 49, 50
+            user32.LoadImageW.restype = ctypes.c_void_p
+            user32.LoadImageW.argtypes = [
+                ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+            ]
+            return int(
+                user32.LoadImageW(
+                    None,
+                    str(ico),
+                    IMAGE_ICON,
+                    user32.GetSystemMetrics(SM_CXSMICON),
+                    user32.GetSystemMetrics(SM_CYSMICON),
+                    LR_LOADFROMFILE,
+                )
+                or 0
+            )
+        except Exception:
+            return 0
 
     def _create_gauge_hicon(self, size: int = 32) -> int:
         """Creates a crisp 32x32 RGBA speedometer/gauge HICON in memory via CreateIconIndirect."""
@@ -462,7 +490,9 @@ class SystemTrayIcon:
             return
         self._hwnd = hwnd
 
-        hicon = self._create_gauge_hicon(32)
+        hicon = self._load_app_hicon()
+        if not hicon:
+            hicon = self._create_gauge_hicon(32)
         if not hicon:
             # Fallback to standard Windows app icon
             IDI_APPLICATION = 32512
