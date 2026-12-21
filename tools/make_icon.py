@@ -84,6 +84,22 @@ def sd_arc(x: float, y: float, r: float, half_w: float, a0: float, a1: float) ->
     return min(math.hypot(x - ex, y - ey) for ex, ey in ends) - half_w
 
 
+def sd_lens(x: float, y: float, a: float, b: float) -> float:
+    """Horizontal convex lens (vesica): intersection of two circles, half width a, half height b."""
+    c = (a * a - b * b) / (2.0 * b)
+    r = c + b
+    return max(math.hypot(x, y - c) - r, math.hypot(x, y + c) - r)
+
+
+def sd_punched_eye(x: float, y: float, a: float, b: float, hole: float) -> float:
+    """Lens with a centred circular hole of radius `hole` cut out."""
+    return max(sd_lens(x, y, a, b), -sd_circle(x, y, hole))
+
+
+# Simple eye: lens 2a x 2b, pupil circle radius PUPIL_R, negative gap EYE_GAP around it
+EYE_A, EYE_B, PUPIL_R, EYE_GAP = 50.0, 27.0, 13.0, 6.5
+
+
 def render(variant: str, size: int) -> list[list[RGBA]]:
     s = size / 256.0  # design grid is 256 x 256, origin at centre
     px = 1.0 / s  # one output pixel in design units
@@ -109,6 +125,16 @@ def render(variant: str, size: int) -> list[list[RGBA]]:
                 )  # type: ignore[assignment]
                 alpha = out_a
 
+            if variant == "E":
+                # Eye only: the simple punched eye centred on the tile
+                d_tile = sd_round_rect(x, y, 120, 120, 52)
+                over(_hex(TILE_EDGE), _aa(d_tile, px))
+                over(_hex(BG_TILE), _aa(d_tile + 5, px))
+                ex, ey, k = x, y, 1.9
+                over(_hex(SCLERA), _aa(sd_punched_eye(ex / k, ey / k, EYE_A, EYE_B, PUPIL_R + EYE_GAP) * k, px))
+                over(_hex(SKY), _aa(sd_circle(ex / k, ey / k, PUPIL_R) * k, px))
+                row.append((col[0], col[1], col[2], alpha))
+                continue
             if variant in ("A", "B"):
                 # Rounded-square tile with a thin edge
                 d_tile = sd_round_rect(x, y, 120, 120, 52)
@@ -137,18 +163,27 @@ def render(variant: str, size: int) -> list[list[RGBA]]:
                     a = math.pi * (1.0 - f)
                     over(_hex(BG_TILE), _aa(sd_segment(x, dy, 70 * math.cos(a), -70 * math.sin(a), 98 * math.cos(a), -98 * math.sin(a), 2.2), px))
 
-            # Needle
+            # Needle (variant A starts it just outside the eye so the gap stays empty)
             nx, ny = 70 * math.cos(a_needle), -70 * math.sin(a_needle)
-            over(_hex(WHITE), _aa(sd_segment(x, dy, 0, 0, nx, ny, 6.5), px))
+            n0 = 0.0
+            if variant == "A":
+                ca, sa = math.cos(a_needle), math.sin(a_needle)
+                # distance from the centre to the lens edge along the needle, plus a small gap
+                lo, hi = 0.0, EYE_A
+                for _ in range(24):
+                    mid = (lo + hi) / 2
+                    if sd_lens(mid * ca, -mid * sa, EYE_A, EYE_B) < 0:
+                        lo = mid
+                    else:
+                        hi = mid
+                n0 = hi + EYE_GAP
+            over(_hex(WHITE), _aa(sd_segment(x, dy, n0 * math.cos(a_needle), -n0 * math.sin(a_needle), nx, ny, 6.5), px))
 
             if variant == "A":
-                # Eye as the needle hub
-                d_eye = sd_ellipse(x, dy, 40, 27)
-                over(_hex(PUPIL), _aa(d_eye - 5, px))
-                over(_hex(SCLERA), _aa(d_eye, px))
-                over(_hex(SKY), _aa(sd_circle(x - 4, dy, 17), px))
-                over(_hex(PUPIL), _aa(sd_circle(x - 4, dy, 8.5), px))
-                over(_hex(WHITE), _aa(sd_circle(x + 1, dy + 7, 4.5), px))
+                # Simple eye as the needle hub: horizontal convex lens with the pupil punched out,
+                # leaving a ring of negative space between the pupil and the lens.
+                over(_hex(SCLERA), _aa(sd_punched_eye(x, dy, EYE_A, EYE_B, PUPIL_R + EYE_GAP), px))
+                over(_hex(SKY), _aa(sd_circle(x, dy, PUPIL_R), px))
             elif variant == "B":
                 # Plain hub + eye below the dial ("T-O-KEN" wordmark eye)
                 over(_hex(SKY), _aa(sd_circle(x, dy, 14), px))
@@ -203,7 +238,7 @@ DEFAULT_VARIANT = "A"
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("A", "B", "C"))
+    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("A", "B", "C", "E"))
     ap.add_argument("--size", type=int, default=256)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
