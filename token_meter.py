@@ -42,6 +42,7 @@ from collectors import (
     format_reset_countdown,
     format_reset_time_and_eta,
     format_tokens,
+    should_auto_sync_cli,
 )
 from icons import draw_provider_logo
 from status_logic import (  # noqa: F401 - re-exported for compatibility
@@ -94,7 +95,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.14.2"
+APP_VERSION = "0.1.14.3"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -1521,6 +1522,7 @@ class TokenMeterApp:
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
         self.check_updates_enabled: bool = bool(self.cfg.get("check_updates", False))
         self._cli_sync_running: bool = False
+        self._last_cli_sync_ts: float = 0.0
         self._cli_sync_job: str | None = None
         self._update_checking: bool = False
         self._available_update_tag: str | None = None
@@ -3510,7 +3512,7 @@ class TokenMeterApp:
 
         tk.Checkbutton(
             sync_row,
-            text="Auto Live CLI Sync (5m, opt-in)",
+            text="Auto Live CLI Sync (5-15m, opt-in)",
             variable=sync_var,
             command=_toggle_cli_sync,
             bg=self.palette.bg_card,
@@ -3786,7 +3788,12 @@ class TokenMeterApp:
     def _cli_sync_tick(self) -> None:
         self._cli_sync_job = None
         if self.live_cli_sync:
-            self._trigger_live_cli_sync()
+            gem_last = max(
+                (s.last_activity for s in self._summaries if s.agent == "gemini" and s.last_activity),
+                default=None,
+            )
+            if should_auto_sync_cli(time.time(), self._last_cli_sync_ts, gem_last):
+                self._trigger_live_cli_sync()
             self._arm_cli_sync_timer()
         if self.check_updates_enabled:
             self._trigger_update_check(silent=True)
@@ -3795,6 +3802,7 @@ class TokenMeterApp:
         if self._cli_sync_running:
             return
         self._cli_sync_running = True
+        self._last_cli_sync_ts = time.time()
         self.status_lbl.config(text="Syncing CLI quota…")
 
         def _worker() -> None:
