@@ -136,13 +136,65 @@ def sd_tapered_segment(x: float, y: float, ax: float, ay: float, bx: float, by: 
     return math.hypot(px_ - dx * h, py_ - dy * h) - (r_a + (r_b - r_a) * h)
 
 
+# Monospace stroke glyphs (JetBrains Mono-like: round caps, uniform stroke) on a 20 x 30 cell,
+# y down, baseline at 30, x-height 20. Items: ("l", x0, y0, x1, y1) segment or
+# ("a", cx, cy, rx, ry, a0_deg, a1_deg) elliptical arc (math angles, CCW, y up).
+GLYPHS: dict[str, list[tuple[object, ...]]] = {
+    "T": [("l", 2, 0, 18, 0), ("l", 10, 0, 10, 30)],
+    "o": [("a", 10, 20, 7.5, 10, 0, 360)],
+    "k": [("l", 3.5, 0, 3.5, 30), ("l", 16, 10, 4, 21.5), ("l", 8.5, 18, 17, 30)],
+    "e": [("l", 2.5, 19.5, 17.5, 19.5), ("a", 10, 20, 7.5, 10, 20, 320)],
+    "n": [("l", 3, 11, 3, 30), ("a", 10, 18, 7, 7, 0, 180), ("l", 17, 18, 17, 30)],
+    "M": [("l", 2, 30, 2, 0), ("l", 2, 0, 10, 19), ("l", 10, 19, 18, 0), ("l", 18, 0, 18, 30)],
+    "t": [("l", 8, 3, 8, 24), ("a", 13, 24, 5, 6, 180, 270), ("l", 13, 30, 17, 30), ("l", 3, 11, 16, 11)],
+    "r": [("l", 4, 10, 4, 30), ("a", 13, 19, 9, 9, 90, 180), ("l", 13, 10, 17, 10)],
+}
+
+
+def _sd_ellipse_arc(x: float, y: float, cx: float, cy: float, rx: float, ry: float, a0: float, a1: float) -> float:
+    ang = math.degrees(math.atan2(-(y - cy), x - cx)) % 360.0
+    full = (a1 - a0) >= 360.0
+    lo, hi = a0 % 360.0, a1 % 360.0
+    inside = full or ((lo <= ang <= hi) if lo <= hi else (ang >= lo or ang <= hi))
+    if inside:
+        k = math.hypot((x - cx) / rx, (y - cy) / ry)
+        return abs(k - 1.0) * min(rx, ry)
+    ends = [(cx + rx * math.cos(math.radians(a)), cy - ry * math.sin(math.radians(a))) for a in (a0, a1)]
+    return min(math.hypot(x - ex, y - ey) for ex, ey in ends)
+
+
+def sd_text(x: float, y: float, text: str, ox: float, oy: float, scale: float, stroke: float) -> float:
+    """Distance to stroked monospace text; (ox, oy) is the top-left of the first cell."""
+    adv = 23.0  # cell advance in glyph units (20 wide + 3 tracking)
+    gx, gy = (x - ox) / scale, (y - oy) / scale
+    i = int(gx // adv)
+    best = 1e9
+    for j in (i - 1, i, i + 1):  # strokes only reach into the neighbouring cells
+        if 0 <= j < len(text):
+            lx = gx - j * adv
+            for item in GLYPHS.get(text[j], []):
+                if item[0] == "l":
+                    _, x0, y0, x1, y1 = item
+                    d = sd_segment(lx, gy, x0, y0, x1, y1, 0.0)  # type: ignore[arg-type]
+                else:
+                    _, cx, cy, rx, ry, a0, a1 = item
+                    d = _sd_ellipse_arc(lx, gy, cx, cy, rx, ry, a0, a1)  # type: ignore[arg-type]
+                best = min(best, d)
+    return best * scale - stroke
+
+
+def text_width(text: str, scale: float) -> float:
+    return (23.0 * len(text) - 3.0) * scale
+
+
 # Final icon (variant F) eye: larger red iris, thin negative gap
 IRIS_R, IRIS_GAP = 19.0, 3.5
+TEXT_MIN_SIZE = 64  # the wordmark is drawn from this icon size up
 TILE_RADIUS = 30.0  # rounded-square tile corner (earlier drafts used 52)
 GAUGE_STOPS = [SKY, GREEN, AMBER, RED]
 
 
-def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[float, ...], float]], None]:
+def render_eye_brow(x: float, y: float, px: float, with_text: bool = True) -> tuple[list[tuple[tuple[float, ...], float]], None]:
     """Final icon: round tile, punched eye with a red iris, tapered gradient 'eyebrow' gauge.
 
     The gauge is concentric with the lens' upper arc, thin and faint on the left, thick and
@@ -153,8 +205,11 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     d_tile = sd_round_rect(x, y, 120, 120, TILE_RADIUS)
     layers.append((_hex(TILE_EDGE), _aa(d_tile, px)))
     layers.append((_hex(BG_TILE), _aa(d_tile + 5, px)))
-    k = 1.17  # design scale of the eye group
-    ex, ey = x / k, y / k  # eye centred on the round tile
+    if with_text:
+        k, eye_y = 0.92, -36.0  # eye group shifted up to make room for the wordmark
+    else:
+        k, eye_y = 1.17, 0.0  # small sizes: eye centred, no text (unreadable below 64 px)
+    ex, ey = x / k, (y - eye_y) / k
     gpx = px / k
     c = (EYE_A * EYE_A - EYE_B * EYE_B) / (2.0 * EYE_B)
     r_lens = c + EYE_B
@@ -194,6 +249,12 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     layers.append((_hex(RED), _aa(d_hand, gpx)))
     layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, IRIS_R + IRIS_GAP), gpx)))
     layers.append((_hex(WHITE), _aa(sd_circle(ex, ey, IRIS_R), gpx)))
+    if with_text:
+        ts, stroke = 1.05, 2.9  # glyph scale and half stroke width, in tile units
+        for line, top in (("Token", 16.0), ("Meter", 56.0)):
+            left = -text_width(line, ts) / 2.0
+            if left - 6 <= x <= -left + 6 and top - 6 <= y <= top + 30 * ts + 6:
+                layers.append((_hex(WHITE), _aa(sd_text(x, y, line, left, top, ts, stroke), px)))
     return layers, None
 
 
@@ -223,7 +284,7 @@ def render(variant: str, size: int) -> list[list[RGBA]]:
                 alpha = out_a
 
             if variant == "F":
-                for c_layer, cov in render_eye_brow(x, y, px)[0]:
+                for c_layer, cov in render_eye_brow(x, y, px, with_text=size >= TEXT_MIN_SIZE)[0]:
                     over(c_layer, cov)
                 row.append((col[0], col[1], col[2], alpha))
                 continue
