@@ -396,6 +396,77 @@ CLI_SYNC_MIN_SECS = 300
 CLI_SYNC_MAX_SECS = 900
 CLI_TIMEOUT_SECS = 15
 
+# Opt-in Claude usage poll (online). Claude quota is shared with claude.ai, the desktop app and cloud
+# sessions, which leave no local logs; ~/.claude.json only refreshes while Claude Code runs. This asks
+# the same usage endpoint Claude Code uses, with Claude Code's own sign-in token (read-only: the token
+# is never stored, logged or refreshed here, and is sent only to api.anthropic.com).
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_USAGE_BETA = "oauth-2025-04-20"
+CLAUDE_POLL_MIN_SECS = 300  # never poll more often than this (auto)
+CLAUDE_POLL_FORCE_MIN_SECS = 60  # manual refresh still waits this long between polls
+CLAUDE_POLL_STALE_SECS = 540  # poll only when the newest reading is older (stays under LIVE_MAX_AGE_SECS)
+CLAUDE_POLL_BACKOFF_SECS = 900  # after a failed poll or a missing / expired token
+CLAUDE_POLL_TIMEOUT_SECS = 6
+
+
+def should_poll_claude_usage(
+    now_ts: float, last_attempt_ts: float, newest_reading_ts: float, backoff_until: float = 0.0, force: bool = False
+) -> bool:
+    """Shared rule (Python & Rust `should_poll_claude_usage`) for the opt-in Claude usage poll."""
+    if last_attempt_ts > 0:
+        min_gap = CLAUDE_POLL_FORCE_MIN_SECS if force else CLAUDE_POLL_MIN_SECS
+        if now_ts - last_attempt_ts < min_gap:
+            return False
+    if force:
+        return True
+    if now_ts < backoff_until:
+        return False
+    return newest_reading_ts <= 0 or now_ts - newest_reading_ts >= CLAUDE_POLL_STALE_SECS
+
+
+def parse_claude_usage_response(data: Any, now_ts: float) -> dict[str, tuple[float, float, float | None]]:
+    """Maps the usage response ({five_hour|seven_day: {utilization: 0-100, resets_at}}) to live readings."""
+    out: dict[str, tuple[float, float, float | None]] = {}
+    if not isinstance(data, dict):
+        return out
+    for key, win in (("five_hour", "5h"), ("seven_day", "7d")):
+        w = data.get(key)
+        if not isinstance(w, dict):
+            continue
+        try:
+            pct = float(w.get("utilization"))
+        except (TypeError, ValueError):
+            continue
+        out[win] = (now_ts, max(0.0, min(100.0, pct)), _parse_iso_timestamp(w.get("resets_at")))
+    return out
+
+
+def read_claude_oauth_token(home: pathlib.Path, now_ts: float) -> str | None:
+    """Claude Code's access token from ~/.claude/.credentials.json, or None if missing or expired."""
+    cred = home / ".claude" / ".credentials.json"
+    try:
+        data = json.loads(cred.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001 - missing or unreadable: no poll
+        return None
+    oa = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if not isinstance(oa, dict):
+        return None
+    token = oa.get("accessToken")
+    if not isinstance(token, str) or not token:
+        return None
+    exp = oa.get("expiresAt")
+    if isinstance(exp, (int, float)) and exp / 1000.0 <= now_ts + 60:
+        return None  # expired: Claude Code renews it on its next run; never refreshed here
+    return token
+
+
+def _http_get_json(url: str, headers: dict[str, str], timeout: float) -> Any:
+    import urllib.request
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
 
 def should_auto_sync_cli(now_ts: float, last_sync_ts: float, gemini_last_activity: float | None) -> bool:
     """Shared rule (Python & Rust `should_auto_sync_cli`) for the automatic agy sync."""
@@ -626,6 +697,11 @@ class UsageCollector:
         self._generic_cache = _FileCache()
         # Opt-in live CLI sync results: agent -> {"5h": (ts, used_pct, resets_at), "7d": ...}
         self._live_cli_quotas: dict[str, dict[str, tuple[float, float, float | None]]] = {}
+        # Opt-in Claude usage poll state (see poll_claude_usage).
+        self._claude_poll_attempt_ts = 0.0
+        self._claude_poll_ok_ts = 0.0
+        self._claude_poll_backoff_until = 0.0
+        self._http_get = _http_get_json  # injectable for tests
 
     def _find_orca_readings_path(self) -> pathlib.Path | None:
         """Locates Orca's local non-secret usage readings cache if installed (100% offline)."""
@@ -749,6 +825,52 @@ class UsageCollector:
             except Exception as exc:  # noqa: BLE001 - optional CLI, never fatal
                 log.warning("agy usage sync failed: %s", exc)
         return synced
+
+    def poll_claude_usage(self, force: bool = False) -> bool:
+        """Opt-in: fetches Claude 5h / weekly usage from the server when local readings are stale.
+
+        Returns True when a fresh reading was stored. Never raises; the token is never logged.
+        """
+        now = self._now()
+        cached = self._read_claude_cached_utilization()
+        cache_ts = cached.get("fetched_ts", 0.0) if cached and cached.get("fetched_exact") else 0.0
+        newest = max(float(cache_ts or 0.0), self._claude_poll_ok_ts)
+        if not should_poll_claude_usage(
+            now, self._claude_poll_attempt_ts, newest, self._claude_poll_backoff_until, force=force
+        ):
+            return False
+        self._claude_poll_attempt_ts = now
+        token = read_claude_oauth_token(self.home, now)
+        if token is None:
+            self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.info("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)")
+            return False
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": CLAUDE_USAGE_BETA,
+            "Accept": "application/json",
+            "User-Agent": "just-a-token-meter",
+        }
+        try:
+            data = self._http_get(CLAUDE_USAGE_URL, headers, CLAUDE_POLL_TIMEOUT_SECS)
+        except Exception as exc:  # noqa: BLE001 - network / HTTP errors (messages carry no token)
+            self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.warning("Claude usage poll failed: %s", getattr(exc, "code", None) or type(exc).__name__)
+            return False
+        parsed = parse_claude_usage_response(data, now)
+        if not parsed:
+            self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            log.warning("Claude usage poll: unexpected response shape")
+            return False
+        self._live_cli_quotas["claude"] = parsed
+        self._claude_poll_ok_ts = now
+        self._claude_poll_backoff_until = 0.0
+        return True
+
+    def clear_claude_usage_poll(self) -> None:
+        """Drops the last polled reading (used when the poll is switched off)."""
+        self._live_cli_quotas.pop("claude", None)
+        self._claude_poll_ok_ts = 0.0
 
     def _apply_live_cache_overrides(
         self,

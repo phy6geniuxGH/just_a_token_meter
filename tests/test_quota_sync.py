@@ -649,5 +649,88 @@ class TestCliSyncRule(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "hi")
 
 
+class TestClaudeUsagePoll(unittest.TestCase):
+    """Opt-in Claude usage poll. Rule table matches Rust `claude_poll_rule`."""
+
+    H = 3600.0
+    NOW = 1_800_000_000.0
+
+    def test_rule_table(self) -> None:
+        now, f = self.NOW, collectors.should_poll_claude_usage
+        self.assertTrue(f(now, 0, 0, 0, False))  # never polled, no reading
+        self.assertFalse(f(now, 0, now - 100, 0, False))  # reading still fresh
+        self.assertTrue(f(now, 0, now - 540, 0, False))  # reading 9 min old
+        self.assertFalse(f(now, now - 200, now - 3600, 0, False))  # polled 200 s ago
+        self.assertFalse(f(now, now - 400, now - 3600, now + 10, False))  # backing off
+        self.assertTrue(f(now, now - 400, now - 3600, now + 10, True))  # manual refresh
+        self.assertFalse(f(now, now - 30, now - 3600, 0, True))  # manual, 30 s ago
+
+    def _home(self, tmp: str, expires_in: float = 3600.0) -> pathlib.Path:
+        home = pathlib.Path(tmp)
+        (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+        cred = {"claudeAiOauth": {"accessToken": "secret-tok", "expiresAt": int((self.NOW + expires_in) * 1000)}}
+        (home / ".claude" / ".credentials.json").write_text(json.dumps(cred), encoding="utf-8")
+        # Claude Code last refreshed its cache 16 h ago (the screenshot case).
+        cuu = {
+            "fetchedAtMs": int((self.NOW - 16 * self.H) * 1000),
+            "utilization": {
+                "five_hour": {"utilization": 0.0, "resets_at": "2027-01-14T21:00:00Z"},
+                "seven_day": {"utilization": 10.0, "resets_at": "2027-01-20T08:00:00Z"},
+            },
+        }
+        (home / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": cuu}), encoding="utf-8")
+        return home
+
+    def test_token_reader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            self.assertEqual(collectors.read_claude_oauth_token(home, self.NOW), "secret-tok")
+            self._home(tmp, expires_in=30)
+            self.assertIsNone(collectors.read_claude_oauth_token(home, self.NOW))
+            self.assertIsNone(collectors.read_claude_oauth_token(pathlib.Path(tmp) / "none", self.NOW))
+
+    def test_poll_feeds_the_bars_with_live_values(self) -> None:
+        resp = {
+            "five_hour": {"utilization": 61.0, "resets_at": "2027-01-15T10:00:00Z"},
+            "seven_day": {"utilization": 19.0, "resets_at": "2027-01-20T08:00:00Z"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            c = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+            get = mock.Mock(return_value=resp)
+            c._http_get = get
+            self.assertTrue(c.poll_claude_usage())
+            url, headers, _timeout = get.call_args.args
+            self.assertEqual(url, "https://api.anthropic.com/api/oauth/usage")
+            self.assertEqual(headers["Authorization"], "Bearer secret-tok")
+            self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
+            self.assertFalse(c.poll_claude_usage())  # fresh now: no second call
+            self.assertEqual(get.call_count, 1)
+            with mock.patch.object(c, "_find_orca_readings_path", return_value=None):
+                s = c.collect_claude(self.NOW - 5 * self.H, self.NOW - 5 * self.H, self.NOW - 7 * 86400, self.NOW - 30 * 86400)
+        self.assertAlmostEqual(s.avail_5h_pct, 39.0)
+        self.assertAlmostEqual(s.avail_7d_pct, 81.0)
+        self.assertTrue(s.limit_5h_is_live)
+        self.assertTrue(s.limit_7d_is_live)
+        self.assertEqual(s.limit_5h_as_of, self.NOW)
+
+    def test_failure_backs_off_and_never_logs_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            c = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+            c._http_get = mock.Mock(side_effect=OSError("boom secret-tok"))
+            with self.assertLogs("token_meter.collectors", level="WARNING") as logs:
+                self.assertFalse(c.poll_claude_usage())
+            self.assertNotIn("secret-tok", "\n".join(logs.output))
+            self.assertGreater(c._claude_poll_backoff_until, self.NOW)
+            self.assertNotIn("claude", c._live_cli_quotas)
+            # Expired token: no network call at all.
+            self._home(tmp, expires_in=30)
+            c2 = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+            c2._http_get = mock.Mock()
+            self.assertFalse(c2.poll_claude_usage())
+            c2._http_get.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
