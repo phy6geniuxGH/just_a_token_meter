@@ -100,6 +100,52 @@ def sd_punched_eye(x: float, y: float, a: float, b: float, hole: float) -> float
 EYE_A, EYE_B, PUPIL_R, EYE_GAP = 50.0, 27.0, 13.0, 6.5
 
 
+def sd_eyebrow(x: float, y: float, cy: float, radius: float, a_left: float, a_right: float,
+               w_left: float, w_right: float) -> tuple[float, float]:
+    """Tapered arc concentric with a circle centred at (0, cy) (y down).
+
+    Returns (signed distance, u) where u runs 0 at the thin left end to 1 at the thick right end.
+    Angles are math angles (CCW from +x, y up) with a_left > a_right.
+    """
+    ang = math.atan2(-(y - cy), x)
+    u = (a_left - ang) / (a_left - a_right)
+    if 0.0 <= u <= 1.0:
+        hw = (w_left + (w_right - w_left) * u) / 2.0
+        return abs(math.hypot(x, y - cy) - radius) - hw, u
+    # Round caps at each end
+    best = (1e9, 0.0)
+    for a, w, uu in ((a_left, w_left, 0.0), (a_right, w_right, 1.0)):
+        ex, ey = radius * math.cos(a), cy - radius * math.sin(a)
+        d = math.hypot(x - ex, y - ey) - w / 2.0
+        if d < best[0]:
+            best = (d, uu)
+    return best
+
+
+def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[float, ...], float]], None]:
+    """Final icon: round tile, simple punched eye, tapered gradient 'eyebrow' meter.
+
+    The eyebrow is concentric with the lens' upper arc, thin and faint on the left, thick and
+    opaque on the right (speed). Returns layers (colour, coverage) bottom to top.
+    """
+    layers: list[tuple[tuple[float, ...], float]] = []
+    d_tile = sd_circle(x, y, 122)
+    layers.append((_hex(TILE_EDGE), _aa(d_tile, px)))
+    layers.append((_hex(BG_TILE), _aa(d_tile + 5, px)))
+    k = 1.45  # design scale of the eye group
+    ex, ey = x / k, y / k - 14.0  # eye centre at (0, 14) in group units
+    gpx = px / k
+    c = (EYE_A * EYE_A - EYE_B * EYE_B) / (2.0 * EYE_B)
+    r_lens = c + EYE_B
+    d_brow, u = sd_eyebrow(ex, ey, c, r_lens + 15.0, math.radians(155), math.radians(28), 3.0, 17.0)
+    col = _ramp(u, [SKY, GREEN, AMBER])
+    a = 0.28 + 0.72 * u
+    layers.append((col, _aa(d_brow, gpx) * a))
+    layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, PUPIL_R + EYE_GAP), gpx)))
+    layers.append((_hex(SKY), _aa(sd_circle(ex, ey, PUPIL_R), gpx)))
+    return layers, None
+
+
 def render(variant: str, size: int) -> list[list[RGBA]]:
     s = size / 256.0  # design grid is 256 x 256, origin at centre
     px = 1.0 / s  # one output pixel in design units
@@ -125,6 +171,11 @@ def render(variant: str, size: int) -> list[list[RGBA]]:
                 )  # type: ignore[assignment]
                 alpha = out_a
 
+            if variant == "F":
+                for c_layer, cov in render_eye_brow(x, y, px)[0]:
+                    over(c_layer, cov)
+                row.append((col[0], col[1], col[2], alpha))
+                continue
             if variant == "E":
                 # Eye only: the simple punched eye centred on the tile
                 d_tile = sd_round_rect(x, y, 120, 120, 52)
@@ -233,12 +284,12 @@ def encode_ico(pngs: dict[int, bytes]) -> bytes:
 
 
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-DEFAULT_VARIANT = "A"
+DEFAULT_VARIANT = "F"
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("A", "B", "C", "E"))
+    ap.add_argument("--variant", default=DEFAULT_VARIANT, choices=("A", "B", "C", "E", "F"))
     ap.add_argument("--size", type=int, default=256)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
