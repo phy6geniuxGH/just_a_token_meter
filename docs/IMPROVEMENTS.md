@@ -51,6 +51,37 @@
 
 ---
 
+## Batch 2026-12-21 (planned, target `v0.1.15.0` for app changes)
+
+> Requested 2026-12-21. Implemented one item at a time after developer approval. Status: `planned` / `in progress` / `shipped vX`.
+
+### Changes
+- [ ] **Token Meter app icon** (`planned`): Replace the generic Windows shortcut icon with a Token Meter icon based on the header speedometer + eye. 2 to 3 drafts first, then `.ico`/`.png` assets wired into the desktop shortcut, window/taskbar, tray, Rust build and Linux/macOS launchers.
+
+### Enhancements
+- [ ] **Aligned dashboard panel borders** (`planned`): Limits sub-card border sits outside the card background on hover; Classic view shows dotted "cut" borders where 1px edges meet. Align all panel edges.
+- [ ] **Rounded corners on provider dashboards** (`planned`): Provider cards and Limits sub-cards get the same rounded corners as the rest of the widget.
+- [ ] **Visible rounded border corners** (`planned`): Daily Usage and Activity get a drawn rounded border (1.5 to 2px). Tk canvas has no anti-aliasing on Windows, so the border is drawn by the app (with Pillow anti-aliased corners as fallback).
+
+### Features
+- [ ] **Edge snap + auto-hide on top and bottom edges** (`planned`): Extend Edge Auto-Hide Peek from left/right to all four monitor edges. Bottom edge hides just above the taskbar.
+
+### Inquiries
+- [ ] **Header refresh button** (`planned`, decision D-001): The button only re-read local logs, which the auto timer already does, so it looked inactive. It will re-read logs + run Sync Now, show a spinner, and report the update time.
+
+### Updates
+- [ ] **Documentation refresh** (`planned`): README and DOCUMENTATION cover the new icon, panels, 4-edge snap, refresh behaviour, and name the gear button "Settings (⚙)" instead of `CAP▾`/`OPT`.
+
+### Requests (developer tooling, local only)
+- [ ] **graphify code map** (`planned`): `graphifyy` (`graphify extract . --code-only`, offline tree-sitter) for a queryable function map in `graphify-out/` (gitignored).
+- [ ] **Learning folder** (`planned`): `learning/CURRICULUM.md` + `learning/INTERACTIVE_LEARNING.html` (gitignored).
+- [x] **Agent session log** (`done`): `agents/agent_sessions/YYMMDD_SESSIONS.md`, one file per day; "start the session" / "end the session" briefings.
+- [x] **Decisions log** (`done`): `docs/DECISIONS.md` (gitignored) logs every developer decision and agent inquiry.
+- [x] **Agent reviews folder** (`done`): `docs/reviews/<agent_name>_YYMMDD_<review-or-request-title>.md` (gitignored).
+- [x] **Untracked developer folders** (`done`): `docs/reviews/`, `docs/DECISIONS.md`, `learning/`, `graphify-out/`, `.graphifyignore` added to `.gitignore`.
+
+---
+
 ## Your Suggestions
 
 > Add your own ideas, feature requests, UI sketches, or priority votes below!
