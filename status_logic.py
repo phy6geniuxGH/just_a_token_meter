@@ -192,3 +192,32 @@ def compute_mascot_eye_mood(
     if latest_act is None or (now_ts - latest_act) > 1200.0:
         return "sleepy"
     return "normal"
+
+
+# Header refresh button (shared rule, mirrored in rust/src/main.rs)
+REFRESH_SPINNER_FRAMES: tuple[str, ...] = ("◐", "◓", "◑", "◒")
+REFRESH_MIN_SPIN_SECS: float = 0.6
+REFRESH_TIMEOUT_SECS: float = 30.0
+REFRESH_IDLE_TOOLTIP = "Refresh now: re-read local logs + sync live CLI quota"
+_SYNC_DISPLAY_NAMES = {"claude": "Claude", "codex": "OpenAI", "openai": "OpenAI", "gemini": "Google AI"}
+
+
+def format_manual_refresh_result(
+    synced_agents: list[str] | None, error: str | None, when_hms: str
+) -> tuple[str, str]:
+    """Returns (status_text, tooltip) after a header refresh click.
+
+    `synced_agents` lists agents whose live CLI quota was synced; `error` is set when the
+    refresh failed or timed out.
+    """
+    if error:
+        return ("Refresh failed", f"Refresh failed at {when_hms}: {error[:60]}\nClick to retry")
+    names = sorted({_SYNC_DISPLAY_NAMES.get(a, a) for a in (synced_agents or []) if a})
+    if names:
+        sync_part = "live quota synced: " + ", ".join(names)
+    else:
+        sync_part = "no live CLI quota (agy not found or no data)"
+    return (
+        f"Updated {when_hms}",
+        f"Updated {when_hms} · local logs re-read · {sync_part}\nClick to refresh again",
+    )

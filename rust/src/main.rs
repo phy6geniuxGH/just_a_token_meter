@@ -14,13 +14,70 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.14.3";
+const APP_VERSION: &str = "0.1.15.0";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
     "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest";
 const ISSUES_CHOOSE_URL: &str =
     "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose";
+
+// Header refresh button (shared rule, mirrors status_logic.py)
+const REFRESH_SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
+const REFRESH_MIN_SPIN: Duration = Duration::from_millis(600);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+const REFRESH_IDLE_TOOLTIP: &str = "Refresh now: re-read local logs + sync live CLI quota";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ManualRefreshStage {
+    Idle,
+    Sync,
+    Fetch,
+    Done,
+}
+
+fn sync_display_name(agent: &str) -> String {
+    match agent {
+        "claude" => "Claude".to_string(),
+        "codex" | "openai" => "OpenAI".to_string(),
+        "gemini" => "Google AI".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns (status_text, tooltip) after a header refresh click.
+fn format_manual_refresh_result(
+    synced_agents: &[String],
+    error: Option<&str>,
+    when_hms: &str,
+) -> (String, String) {
+    if let Some(err) = error {
+        let short: String = err.chars().take(60).collect();
+        return (
+            "Refresh failed".to_string(),
+            format!("Refresh failed at {}: {}\nClick to retry", when_hms, short),
+        );
+    }
+    let mut names: Vec<String> = synced_agents
+        .iter()
+        .filter(|a| !a.is_empty())
+        .map(|a| sync_display_name(a))
+        .collect();
+    names.sort();
+    names.dedup();
+    let sync_part = if names.is_empty() {
+        "no live CLI quota (agy not found or no data)".to_string()
+    } else {
+        format!("live quota synced: {}", names.join(", "))
+    };
+    (
+        format!("Updated {}", when_hms),
+        format!(
+            "Updated {} · local logs re-read · {}\nClick to refresh again",
+            when_hms, sync_part
+        ),
+    )
+}
 
 fn parse_version_tuple(tag: &str) -> Vec<u32> {
     tag.trim()
@@ -432,6 +489,13 @@ struct TokenMeterApp {
     available_update: Option<(String, String)>,
     update_status: String,
     start_time: Instant,
+    // Header refresh button: Idle -> Sync -> Fetch -> Done -> Idle
+    manual_stage: ManualRefreshStage,
+    manual_started: Instant,
+    manual_synced: Vec<String>,
+    manual_refetch_queued: bool,
+    manual_error: Option<String>,
+    refresh_tooltip: String,
 }
 
 impl TokenMeterApp {
@@ -476,6 +540,12 @@ impl TokenMeterApp {
             available_update: None,
             update_status: String::new(),
             start_time: Instant::now(),
+            manual_stage: ManualRefreshStage::Idle,
+            manual_started: Instant::now(),
+            manual_synced: Vec::new(),
+            manual_refetch_queued: false,
+            manual_error: None,
+            refresh_tooltip: REFRESH_IDLE_TOOLTIP.to_string(),
         };
         app.trigger_refresh();
         app
@@ -495,6 +565,29 @@ impl TokenMeterApp {
             let data = collect_all(tf, &caps, &live_cli);
             let _ = tx.send(data);
         });
+    }
+
+    /// Header refresh: sync live CLI quota, then re-read local logs.
+    fn manual_refresh(&mut self) {
+        if self.manual_stage != ManualRefreshStage::Idle {
+            return;
+        }
+        self.manual_stage = ManualRefreshStage::Sync;
+        self.manual_started = Instant::now();
+        self.manual_synced.clear();
+        self.manual_refetch_queued = false;
+        self.manual_error = None;
+        // A sync already in flight reports through the same receiver.
+        self.trigger_cli_sync();
+    }
+
+    fn finish_manual_refresh(&mut self) {
+        let when = Local::now().format("%H:%M:%S").to_string();
+        let (_status, tip) =
+            format_manual_refresh_result(&self.manual_synced, self.manual_error.as_deref(), &when);
+        self.refresh_tooltip = tip;
+        self.manual_stage = ManualRefreshStage::Idle;
+        self.manual_refetch_queued = false;
     }
 
     fn trigger_cli_sync(&mut self) {
@@ -1283,10 +1376,23 @@ impl eframe::App for TokenMeterApp {
         }
         if let Some(rx) = &self.cli_sync_rx {
             if let Ok(synced) = rx.try_recv() {
+                let synced_names: Vec<String> = synced
+                    .iter()
+                    .filter(|(_, (a, b))| a.is_some() || b.is_some())
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 for (k, v) in synced {
                     self.live_cli_quotas.insert(k, v);
                 }
                 self.cli_sync_rx = None;
+                if self.manual_stage == ManualRefreshStage::Sync {
+                    self.manual_synced = synced_names;
+                    self.manual_stage = ManualRefreshStage::Fetch;
+                    if self.rx.is_some() {
+                        // The fetch in flight started before the sync finished; fetch again after it.
+                        self.manual_refetch_queued = true;
+                    }
+                }
                 self.trigger_refresh();
             }
         }
@@ -1363,6 +1469,25 @@ impl eframe::App for TokenMeterApp {
                 );
                 self.summaries = data;
                 self.rx = None;
+                if self.manual_stage == ManualRefreshStage::Fetch {
+                    if self.manual_refetch_queued {
+                        self.manual_refetch_queued = false;
+                        self.trigger_refresh();
+                    } else {
+                        self.manual_stage = ManualRefreshStage::Done;
+                    }
+                }
+            }
+        }
+        if self.manual_stage != ManualRefreshStage::Idle {
+            let elapsed = self.manual_started.elapsed();
+            if elapsed > REFRESH_TIMEOUT {
+                self.manual_error = Some("timed out".to_string());
+                self.finish_manual_refresh();
+            } else if self.manual_stage == ManualRefreshStage::Done && elapsed >= REFRESH_MIN_SPIN {
+                self.finish_manual_refresh();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
         }
         if self.last_refresh.elapsed() >= Duration::from_secs(3) {
@@ -1491,6 +1616,19 @@ impl eframe::App for TokenMeterApp {
                                     egui::WindowLevel::Normal
                                 },
                             ));
+                        }
+                        let refresh_label = if self.manual_stage == ManualRefreshStage::Idle {
+                            "↻"
+                        } else {
+                            let idx = (self.manual_started.elapsed().as_millis() / 120) as usize;
+                            REFRESH_SPINNER_FRAMES[idx % REFRESH_SPINNER_FRAMES.len()]
+                        };
+                        if ui
+                            .small_button(refresh_label)
+                            .on_hover_text(self.refresh_tooltip.clone())
+                            .clicked()
+                        {
+                            self.manual_refresh();
                         }
                         if ui
                             .small_button("VIZ")
@@ -2343,4 +2481,30 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(TokenMeterApp::new()))),
     )
+}
+
+#[cfg(test)]
+mod refresh_button_tests {
+    use super::*;
+
+    #[test]
+    fn manual_refresh_reports_synced_providers() {
+        let (status, tip) =
+            format_manual_refresh_result(&["gemini".to_string()], None, "12:34:56");
+        assert_eq!(status, "Updated 12:34:56");
+        assert!(tip.contains("live quota synced: Google AI"));
+    }
+
+    #[test]
+    fn manual_refresh_reports_no_cli() {
+        let (_status, tip) = format_manual_refresh_result(&[], None, "01:02:03");
+        assert!(tip.contains("no live CLI quota"));
+    }
+
+    #[test]
+    fn manual_refresh_reports_error() {
+        let (status, tip) = format_manual_refresh_result(&[], Some("timed out"), "01:02:03");
+        assert_eq!(status, "Refresh failed");
+        assert!(tip.contains("timed out"));
+    }
 }

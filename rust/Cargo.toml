@@ -1,7 +1,7 @@
 [package]
 name = "token-meter"
 # Cargo needs 3-part semver: the first three digits of APP_VERSION (CI checks they match).
-version = "0.1.14"
+version = "0.1.15"
 edition = "2021"
 description = "Lightweight always-on-top desktop token meter for Claude, OpenAI, and Google AI Pro CLIs"
 
