@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.14.1";
+const APP_VERSION: &str = "0.1.14.2";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -1897,9 +1897,9 @@ impl eframe::App for TokenMeterApp {
                             let wk_guard = compute_weekly_pace_guardrail(s, &today_key, c7_m);
                             let burn_eta = self.burn_etas.get(&s.agent).copied().flatten();
 
-                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, _win_secs, row_eta, row_guard) in [
-                                ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32, burn_eta, None),
-                                ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32, None, wk_guard),
+                            for (tag, long_tag, tokens, avail_opt, is_live, resets_at, _win_secs, row_eta, row_guard, as_of) in [
+                                ("5h", "5-hour", s.window_5h_tokens, s.avail_5h_pct, s.limit_5h_is_live, s.resets_5h_at, 18000.0_f32, burn_eta, None, s.as_of_5h),
+                                ("Wk", "Weekly", s.window_7d_tokens, s.avail_7d_pct, s.limit_7d_is_live, s.resets_7d_at, 604800.0_f32, None, wk_guard, s.as_of_7d),
                             ] {
                                 let avail = avail_opt.unwrap_or(0.0).clamp(0.0, 100.0);
                                 let used = (100.0 - avail).clamp(0.0, 100.0);
@@ -2064,7 +2064,14 @@ impl eframe::App for TokenMeterApp {
                                         let label_text = if let Some(_) = avail_opt {
                                             let alert = if avail < 20.0 { "! " } else { "" };
                                             let pfx = if is_live { "" } else { "~" };
-                                            format!("{}{}{:.0}% {} ({})", alert, pfx, disp_pct, mode_word, format_tokens(tokens))
+                                            // A reading that is no longer live says when the server value was taken.
+                                            let as_of_txt = match chrono::DateTime::from_timestamp(as_of, 0) {
+                                                Some(dt) if !is_live && as_of > 0 => {
+                                                    format!(" as of {}", dt.with_timezone(&Local).format("%H:%M"))
+                                                }
+                                                _ => String::new(),
+                                            };
+                                            format!("{}{}{:.0}% {} ({}){}", alert, pfx, disp_pct, mode_word, format_tokens(tokens), as_of_txt)
                                         } else {
                                             format_tokens(tokens)
                                         };

@@ -6,7 +6,7 @@
     "claude": {
       "total_tokens": 1000000,
       "avail_7d_pct": 60.0,
-      "live_7d": true,
+      "live_7d": false,
       "resets_7d_at": 1800172800,
       "avail_5h_pct": 100.0,
       "live_5h": false

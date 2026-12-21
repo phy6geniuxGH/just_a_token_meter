@@ -9,7 +9,7 @@
       "window_7d_tokens": 4000,
       "avail_5h_pct": null,
       "avail_7d_pct": 70.0,
-      "live_7d": true,
+      "live_7d": false,
       "resets_7d_at": 1800258300
     }
   }

@@ -94,7 +94,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.14.1"
+APP_VERSION = "0.1.14.2"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -818,6 +818,7 @@ class WindowBarRow(tk.Frame):
         resets_at: float | None = None,
         burn_eta_mins: float | None = None,
         weekly_guard_pct: float | None = None,
+        as_of: float = 0.0,
     ) -> None:
         self._tokens = tokens
         self._share_denom = share_denominator
@@ -854,13 +855,15 @@ class WindowBarRow(tk.Frame):
                 alert_prefix = ""
 
             prefix = "" if is_live else "~"
+            # A reading that is no longer live says when the server value was taken.
+            as_of_txt = f" as of {time.strftime('%H:%M', time.localtime(as_of))}" if (not is_live and as_of > 0) else ""
             disp_col = (
                 (self._flash_color or self._warn_color)
                 if self._is_critical
                 else (self._warn_color if self._warn_color else self._palette.text_primary)
             )
             self.val_lbl.config(
-                text=f"{alert_prefix}{prefix}{display_pct:.0f}% {mode_word} ({tok_str})",
+                text=f"{alert_prefix}{prefix}{display_pct:.0f}% {mode_word} ({tok_str}){as_of_txt}",
                 fg=disp_col,
                 font=("Consolas", 8, "bold") if avail < 20.0 else ("Consolas", 8),
             )
@@ -1446,6 +1449,7 @@ class AgentCard(tk.Frame):
             is_live=summary.limit_5h_is_live,
             resets_at=summary.limit_5h_resets_at,
             burn_eta_mins=burn_eta_mins,
+            as_of=summary.limit_5h_as_of,
         )
         self.bar_7d.update_bar(
             tokens=summary.window_7d_tokens,
@@ -1454,6 +1458,7 @@ class AgentCard(tk.Frame):
             is_live=summary.limit_7d_is_live,
             resets_at=summary.limit_7d_resets_at,
             weekly_guard_pct=weekly_guard_pct,
+            as_of=summary.limit_7d_as_of,
         )
         self._render_model_chips(summary.model_usage)
 

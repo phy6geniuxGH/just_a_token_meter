@@ -126,7 +126,7 @@ class TestQuotaSyncRegression(unittest.TestCase):
         self.assertFalse(s.limit_5h_is_live)
         self.assertIsNone(s.limit_5h_resets_at)
         self.assertEqual(s.avail_7d_pct, 54.0)
-        self.assertTrue(s.limit_7d_is_live)
+        self.assertFalse(s.limit_7d_is_live)  # reading older than LIVE_MAX_AGE_SECS
 
     def test_claude_expired_orca_5h_anchors_post_reset_tokens(self) -> None:
         now = time.time()
@@ -250,7 +250,7 @@ class TestQuotaSyncRegression(unittest.TestCase):
         # Inferred from the reset time, not a fresh server value -> shown as an estimate.
         self.assertFalse(s.limit_5h_is_live)
         self.assertAlmostEqual(s.avail_7d_pct or 0.0, 92.0, places=1)
-        self.assertTrue(s.limit_7d_is_live)
+        self.assertFalse(s.limit_7d_is_live)  # reading older than LIVE_MAX_AGE_SECS
 
     def test_older_orca_reading_does_not_override_fresher_claude_json(self) -> None:
         now = time.time()
@@ -302,7 +302,7 @@ class TestQuotaSyncRegression(unittest.TestCase):
         # 5h reset happened 5h ago with no use since -> 100% left; weekly still current -> 80% left
         self.assertEqual(s.avail_5h_pct, 100.0)
         self.assertAlmostEqual(s.avail_7d_pct or 0.0, 80.0, places=1)
-        self.assertTrue(s.limit_7d_is_live)
+        self.assertFalse(s.limit_7d_is_live)  # reading older than LIVE_MAX_AGE_SECS
 
     def test_quota_status_messages_and_version_comparison(self) -> None:
         self.assertEqual(
@@ -529,6 +529,16 @@ class TestCalibrationGuards(unittest.TestCase):
         used, _, live, _ = collectors._project_quota_reading([], 5 * self.H, now, 0.0, 30.0, now + self.H)
         self.assertEqual(used, 30.0)
         self.assertFalse(live)
+
+    def test_old_reading_is_not_live_even_without_local_tokens(self) -> None:
+        # Usage on claude.ai or cloud sessions leaves no local logs, so an old reading with no
+        # local delta keeps its value but must not claim to be live.
+        now = 1_800_000_000.0
+        fresh = collectors._project_quota_reading([], 5 * self.H, now, now - 300, 2.0, now + self.H)
+        self.assertTrue(fresh[2])
+        old = collectors._project_quota_reading([], 5 * self.H, now, now - 5400, 2.0, now + self.H)
+        self.assertEqual(old[0], 2.0)
+        self.assertFalse(old[2])
 
     # --- collector behavior ---------------------------------------------------------------
 

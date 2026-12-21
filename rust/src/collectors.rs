@@ -97,6 +97,9 @@ pub struct AgentSummary {
     pub limit_7d_is_live: bool,
     pub resets_5h_at: Option<i64>,
     pub resets_7d_at: Option<i64>,
+    /// When the server reading behind each bar was taken (0 = unknown); shown when not live.
+    pub as_of_5h: i64,
+    pub as_of_7d: i64,
     pub last_activity: Option<i64>,
     pub model_usage: Vec<(String, u64)>,
     pub daily_tokens: HashMap<String, u64>,
@@ -387,6 +390,10 @@ pub const CAP_FLOOR_FRACTION: f64 = 0.25;
 pub const CALIB_MAX_AGE_SECS: i64 = 7 * 86400;
 /// Without a fresh reading, estimates rise at most 25 points.
 pub const MAX_PROJECTED_RISE_PCT: f64 = 25.0;
+/// A server reading counts as live only while it is this fresh. Quotas are shared with surfaces that
+/// leave no local logs (claude.ai, desktop and cloud sessions), so "no local tokens since" does not
+/// mean "nothing changed". Mirrors Python `LIVE_MAX_AGE_SECS`.
+pub const LIVE_MAX_AGE_SECS: i64 = 600;
 
 /// Estimates the token capacity of a quota window. Returns (cap, reliable_measurement).
 /// Local logs only see this machine while the server percentage also counts the web, the desktop
@@ -448,6 +455,7 @@ fn bounded_estimate(value: f64, base_pct: f64) -> f64 {
 /// - window already reset but not re-polled -> roll forward, estimate from tokens since reset
 ///   (0 tokens -> 0% used, still an estimate)
 /// - a reading with an unknown time (`rec_ts <= 0`) is never shown as live
+/// - a reading older than LIVE_MAX_AGE_SECS is never shown as live (value kept, marked estimate)
 /// - estimates rise at most MAX_PROJECTED_RISE_PCT above the server value (0 after a reset)
 #[allow(clippy::too_many_arguments)]
 pub fn project_quota_reading(
@@ -463,6 +471,7 @@ pub fn project_quota_reading(
 ) -> Option<(f64, Option<i64>, bool, u64)> {
     let used_pct = used_pct?.clamp(0.0, 100.0);
     let exact_time = rec_ts > 0;
+    let fresh = exact_time && now_ts - rec_ts < LIVE_MAX_AGE_SECS;
     let sum_where = |f: &dyn Fn(i64) -> bool| -> u64 {
         events.iter().filter(|(ts, _)| f(*ts)).map(|(_, t)| *t).sum()
     };
@@ -474,7 +483,7 @@ pub fn project_quota_reading(
         let delta = sum_where(&|ts| ts > rec_ts);
         let win_tok = sum_where(&|ts| ts >= rec_ts - window_secs);
         if delta == 0 || now_ts - rec_ts < 120 {
-            return Some((used_pct, None, true, win_tok));
+            return Some((used_pct, None, fresh, win_tok));
         }
         if cap > 0.0 {
             let used = bounded_estimate(used_pct + delta as f64 / cap * 100.0, used_pct);
@@ -488,7 +497,7 @@ pub fn project_quota_reading(
         let win_tok = sum_where(&|ts| ts >= old_start);
         let delta = sum_where(&|ts| ts >= old_start && exact_time && ts > rec_ts);
         if delta == 0 || (exact_time && now_ts - rec_ts < 120) {
-            return Some((used_pct, Some(resets_at), exact_time, win_tok));
+            return Some((used_pct, Some(resets_at), fresh, win_tok));
         }
         if cap <= 0.0 {
             return Some((used_pct, Some(resets_at), false, win_tok));
@@ -923,6 +932,8 @@ fn collect_claude(
         limit_7d_is_live,
         resets_5h_at,
         resets_7d_at,
+        as_of_5h: if fetched_exact { base_5h_ts } else { 0 },
+        as_of_7d: if fetched_exact { base_7d_ts } else { 0 },
         last_activity: last_act,
         model_usage: finalize_models("claude", &models),
         daily_tokens: daily,
@@ -1142,6 +1153,7 @@ fn collect_openai(
     let mut resets_7d = None;
     let mut base_5h_ts = 0i64;
     let mut base_7d_ts = 0i64;
+    let mut codex_exact = false;
     if let Some((_, rl)) = latest_rl {
         let rl_exact = rl.get("_exact").and_then(Value::as_bool).unwrap_or(false);
         for (key, default_secs) in [("primary", 5 * 3600), ("secondary", 7 * 86400)] {
@@ -1172,6 +1184,7 @@ fn collect_openai(
                 continue;
             };
             let live = live && rl_exact;
+            codex_exact = rl_exact;
             let avail = Some((100.0 - u).clamp(0.0, 100.0) as f32);
             if is_5h {
                 avail_5h = avail;
@@ -1204,6 +1217,8 @@ fn collect_openai(
         limit_7d_is_live: live_7d,
         resets_5h_at: resets_5h,
         resets_7d_at: resets_7d,
+        as_of_5h: if codex_exact { base_5h_ts } else { 0 },
+        as_of_7d: if codex_exact { base_7d_ts } else { 0 },
         last_activity: last_act,
         model_usage: finalize_models("codex", &models),
         daily_tokens: daily,
@@ -1213,12 +1228,12 @@ fn collect_openai(
     );
     if summary.avail_5h_pct.is_none() && summary.window_5h_tokens == 0 {
         summary.avail_5h_pct = Some(100.0);
-        summary.limit_5h_is_live = true;
+        summary.limit_5h_is_live = false; // no server reading: an inference, not live
         summary.resets_5h_at = None;
     }
     if summary.avail_7d_pct.is_none() && summary.window_7d_tokens == 0 {
         summary.avail_7d_pct = Some(100.0);
-        summary.limit_7d_is_live = true;
+        summary.limit_7d_is_live = false;
         summary.resets_7d_at = None;
     }
     summary
@@ -1401,6 +1416,8 @@ fn collect_google(
         limit_7d_is_live: false,
         resets_5h_at,
         resets_7d_at,
+        as_of_5h: 0,
+        as_of_7d: 0,
         last_activity: last_act,
         model_usage: finalize_models("gemini", &models),
         daily_tokens: daily,
@@ -1607,6 +1624,8 @@ fn collect_generic(
         limit_7d_is_live: false,
         resets_5h_at: oldest_5h.map(|o| o + 5 * 3600),
         resets_7d_at: oldest_7d.map(|o| o + 7 * 86400),
+        as_of_5h: 0,
+        as_of_7d: 0,
         last_activity: last_act,
         model_usage,
         daily_tokens: daily,
@@ -1889,6 +1908,7 @@ fn apply_live_overrides(
             summary.avail_5h_pct = avail;
             summary.limit_5h_is_live = live;
             summary.resets_5h_at = r_at;
+            summary.as_of_5h = rd.rec_ts;
             if !events.is_empty() {
                 summary.window_5h_tokens = win_tok;
             }
@@ -1896,6 +1916,7 @@ fn apply_live_overrides(
             summary.avail_7d_pct = avail;
             summary.limit_7d_is_live = live;
             summary.resets_7d_at = r_at;
+            summary.as_of_7d = rd.rec_ts;
             if !events.is_empty() {
                 summary.window_7d_tokens = win_tok;
             }
@@ -2070,6 +2091,16 @@ mod quota_projection_tests {
     }
 
     #[test]
+    fn old_reading_is_not_live_even_without_local_tokens() {
+        let now = 1_800_000_000i64;
+        let fresh = project_quota_reading(&[], 5 * H, now, now - 300, Some(2.0), Some(now + H), 0.0, false, false).unwrap();
+        assert!(fresh.2, "a 5-minute-old reading is live");
+        let old = project_quota_reading(&[], 5 * H, now, now - 5400, Some(2.0), Some(now + H), 0.0, false, false).unwrap();
+        assert_eq!(old.0, 2.0);
+        assert!(!old.2, "a 90-minute-old reading keeps its value but is not live");
+    }
+
+    #[test]
     fn reading_without_time_is_never_live() {
         let now = 1_800_000_000i64;
         let (used, _, live, _) =
@@ -2098,6 +2129,8 @@ mod parity_fixtures {
             ("live_7d", Value::from(s.limit_7d_is_live)),
             ("resets_5h_at", i(s.resets_5h_at)),
             ("resets_7d_at", i(s.resets_7d_at)),
+            ("as_of_5h", Value::from(s.as_of_5h)),
+            ("as_of_7d", Value::from(s.as_of_7d)),
         ])
     }
 
