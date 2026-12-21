@@ -1145,6 +1145,8 @@ fn collect_openai(
     }
 
     let rl_ts = latest_rl.as_ref().map(|(t, _)| *t).unwrap_or(0);
+    let rl_exact_any = latest_rl.as_ref().and_then(|(_, rl)| rl.get("_exact").and_then(Value::as_bool)).unwrap_or(false);
+    CODEX_READING_TS.store(if rl_exact_any { rl_ts } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     let mut avail_5h = None;
     let mut avail_7d = None;
     let mut live_5h = false;
@@ -1819,8 +1821,8 @@ pub const CLAUDE_POLL_FORCE_MIN_SECS: i64 = 60;
 pub const CLAUDE_POLL_STALE_SECS: i64 = 540;
 pub const CLAUDE_POLL_BACKOFF_SECS: i64 = 900;
 
-/// Shared rule (Python & Rust `should_poll_claude_usage`) for the opt-in Claude usage poll.
-pub fn should_poll_claude_usage(now_ts: i64, last_attempt_ts: i64, newest_reading_ts: i64, backoff_until: i64, force: bool) -> bool {
+/// Shared rule (Python & Rust `should_poll_usage`) for the opt-in Claude and OpenAI usage polls.
+pub fn should_poll_usage(now_ts: i64, last_attempt_ts: i64, newest_reading_ts: i64, backoff_until: i64, force: bool) -> bool {
     if last_attempt_ts > 0 {
         let min_gap = if force { CLAUDE_POLL_FORCE_MIN_SECS } else { CLAUDE_POLL_MIN_SECS };
         if now_ts - last_attempt_ts < min_gap {
@@ -1903,7 +1905,7 @@ pub fn poll_claude_usage(force: bool) -> bool {
         let g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
         g.as_ref().map(|s| (s.attempt_ts, s.ok_ts, s.backoff_until)).unwrap_or((0, 0, 0))
     };
-    if !should_poll_claude_usage(now, attempt, cache_ts.max(ok), backoff, force) {
+    if !should_poll_usage(now, attempt, cache_ts.max(ok), backoff, force) {
         return false;
     }
     let set = |f: &dyn Fn(&mut ClaudePollState)| {
@@ -1944,6 +1946,147 @@ pub fn claude_poll_reading() -> Option<(Option<LiveQuotaReading>, Option<LiveQuo
 /// Drops the last polled reading (used when the poll is switched off).
 pub fn clear_claude_usage_poll() {
     let mut g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut() {
+        s.reading = None;
+        s.ok_ts = 0;
+    }
+}
+
+// Opt-in OpenAI (Codex) usage poll. Mirrors Python `poll_openai_usage`: same rules as the Claude
+// poll, using the Codex CLI's sign-in token from ~/.codex/auth.json (read-only, on curl's stdin).
+pub const OPENAI_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Newest exact rollout rate_limits time from collect_codex (gate for the OpenAI poll).
+static CODEX_READING_TS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static OPENAI_POLL: Mutex<Option<ClaudePollState>> = Mutex::new(None);
+
+fn base64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// The `exp` claim of a JWT (payload only, signature not checked).
+fn jwt_exp(token: &str) -> Option<f64> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&base64url_decode(parts[1])?).ok()?;
+    v.get("exp").and_then(Value::as_f64)
+}
+
+/// (access_token, account_id) from ~/.codex/auth.json, or None if missing, API-key only or expired.
+pub fn read_codex_oauth_token(home: &Path, now_ts: i64) -> Option<(String, Option<String>)> {
+    let text = fs::read_to_string(home.join(".codex").join("auth.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let tokens = v.get("tokens")?;
+    let token = tokens.get("access_token").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())?;
+    if let Some(exp) = jwt_exp(token) {
+        if exp <= (now_ts + 60) as f64 {
+            return None; // expired: the Codex CLI renews it on its next run; never refreshed here
+        }
+    }
+    let acct = tokens.get("account_id").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty()).map(String::from);
+    Some((token.to_string(), acct))
+}
+
+/// Maps {rate_limit: {primary_window|secondary_window: {used_percent, limit_window_seconds, reset_at}}}
+/// by window length (< 1 day = 5h bar), like rollout rate_limits.
+pub fn parse_openai_usage_response(v: &Value, now_ts: i64) -> (Option<LiveQuotaReading>, Option<LiveQuotaReading>) {
+    let rl = ["rate_limit", "rateLimit", "rate_limits", "rateLimits"].iter().find_map(|k| v.get(*k).filter(|x| x.is_object()));
+    let Some(rl) = rl else { return (None, None) };
+    let (mut h5, mut d7) = (None, None);
+    for (keys, default_secs) in [(["primary_window", "primaryWindow", "primary"], 5 * 3600i64), (["secondary_window", "secondaryWindow", "secondary"], 7 * 86400)] {
+        let Some(w) = keys.iter().find_map(|k| rl.get(*k).filter(|x| x.is_object())) else { continue };
+        let Some(pct) = w.get("used_percent").or_else(|| w.get("usedPercent")).and_then(Value::as_f64) else { continue };
+        let win_secs = w
+            .get("limit_window_seconds")
+            .or_else(|| w.get("limitWindowSeconds"))
+            .and_then(Value::as_f64)
+            .map(|x| x as i64)
+            .filter(|x| *x > 0)
+            .unwrap_or(default_secs);
+        let reset = parse_ts(w.get("reset_at").or_else(|| w.get("resetAt")).or_else(|| w.get("resets_at")))
+            .or_else(|| w.get("reset_after_seconds").and_then(Value::as_f64).map(|x| now_ts + x as i64));
+        let r = Some(LiveQuotaReading { rec_ts: now_ts, used_pct: pct.clamp(0.0, 100.0), resets_at: reset });
+        if win_secs < 86400 {
+            h5 = r;
+        } else {
+            d7 = r;
+        }
+    }
+    (h5, d7)
+}
+
+/// Opt-in: polls Codex usage when local readings are stale. Returns true when a fresh reading was stored.
+pub fn poll_openai_usage(force: bool) -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    let now = chrono::Utc::now().timestamp();
+    let (attempt, ok, backoff) = {
+        let g = OPENAI_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|s| (s.attempt_ts, s.ok_ts, s.backoff_until)).unwrap_or((0, 0, 0))
+    };
+    let newest = CODEX_READING_TS.load(std::sync::atomic::Ordering::Relaxed).max(ok);
+    if !should_poll_usage(now, attempt, newest, backoff, force) {
+        return false;
+    }
+    let set = |f: &dyn Fn(&mut ClaudePollState)| {
+        let mut g = OPENAI_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(ClaudePollState::default));
+    };
+    set(&|s| s.attempt_ts = now);
+    let Some((token, acct)) = read_codex_oauth_token(&home, now) else {
+        set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+        return false;
+    };
+    let mut headers = format!("Authorization: Bearer {}\nAccept: application/json\nUser-Agent: just-a-token-meter\n", token);
+    if let Some(a) = acct {
+        headers.push_str(&format!("ChatGPT-Account-Id: {}\n", a));
+    }
+    let parsed = curl_get_json_with_headers(OPENAI_USAGE_URL, &headers).map(|v| parse_openai_usage_response(&v, now));
+    match parsed {
+        Some(r) if r.0.is_some() || r.1.is_some() => {
+            set(&|s| {
+                s.reading = Some(r.clone());
+                s.ok_ts = now;
+                s.backoff_until = 0;
+            });
+            true
+        }
+        _ => {
+            set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+            false
+        }
+    }
+}
+
+/// The last polled Codex reading, if the poll is on and has succeeded.
+pub fn openai_poll_reading() -> Option<(Option<LiveQuotaReading>, Option<LiveQuotaReading>)> {
+    OPENAI_POLL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.reading.clone())
+}
+
+/// Drops the last polled Codex reading (used when the poll is switched off).
+pub fn clear_openai_usage_poll() {
+    let mut g = OPENAI_POLL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = g.as_mut() {
         s.reading = None;
         s.ok_ts = 0;
@@ -2165,8 +2308,8 @@ pub fn collect_all_at(
 #[cfg(test)]
 mod quota_projection_tests {
     use super::{
-        calibrate_cap, parse_claude_usage_response, project_quota_reading, read_claude_oauth_token,
-        should_auto_sync_cli, should_poll_claude_usage,
+        calibrate_cap, parse_claude_usage_response, parse_openai_usage_response, project_quota_reading,
+        read_claude_oauth_token, read_codex_oauth_token, should_auto_sync_cli, should_poll_usage,
     };
 
     const H: i64 = 3600;
@@ -2286,13 +2429,13 @@ mod quota_projection_tests {
     fn claude_poll_rule() {
         let now = 1_800_000_000i64;
         // Same table as Python TestClaudeUsagePoll.test_rule_table.
-        assert!(should_poll_claude_usage(now, 0, 0, 0, false)); // never polled, no reading
-        assert!(!should_poll_claude_usage(now, 0, now - 100, 0, false)); // reading still fresh
-        assert!(should_poll_claude_usage(now, 0, now - 540, 0, false)); // reading 9 min old
-        assert!(!should_poll_claude_usage(now, now - 200, now - 3600, 0, false)); // polled 200 s ago
-        assert!(!should_poll_claude_usage(now, now - 400, now - 3600, now + 10, false)); // backing off
-        assert!(should_poll_claude_usage(now, now - 400, now - 3600, now + 10, true)); // manual refresh
-        assert!(!should_poll_claude_usage(now, now - 30, now - 3600, 0, true)); // manual, 30 s ago
+        assert!(should_poll_usage(now, 0, 0, 0, false)); // never polled, no reading
+        assert!(!should_poll_usage(now, 0, now - 100, 0, false)); // reading still fresh
+        assert!(should_poll_usage(now, 0, now - 540, 0, false)); // reading 9 min old
+        assert!(!should_poll_usage(now, now - 200, now - 3600, 0, false)); // polled 200 s ago
+        assert!(!should_poll_usage(now, now - 400, now - 3600, now + 10, false)); // backing off
+        assert!(should_poll_usage(now, now - 400, now - 3600, now + 10, true)); // manual refresh
+        assert!(!should_poll_usage(now, now - 30, now - 3600, 0, true)); // manual, 30 s ago
     }
 
     #[test]
@@ -2314,6 +2457,56 @@ mod quota_projection_tests {
         assert_eq!(read_claude_oauth_token(&dir, now).as_deref(), Some("tok"));
         std::fs::write(&cred, format!(r#"{{"claudeAiOauth":{{"accessToken":"tok","expiresAt":{}}}}}"#, (now + 30) * 1000)).unwrap();
         assert_eq!(read_claude_oauth_token(&dir, now), None); // expires within a minute
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_usage_response_and_token() {
+        let now = 1_800_000_000i64;
+        // Weekly-only plan reported as primary: must land in the weekly bar.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"rate_limit":{"primary_window":{"used_percent":42.0,"limit_window_seconds":604800,"reset_at":1800100000},"secondary_window":null}}"#,
+        )
+        .unwrap();
+        let (h5, d7) = parse_openai_usage_response(&v, now);
+        assert!(h5.is_none());
+        let d7 = d7.unwrap();
+        assert_eq!((d7.used_pct, d7.resets_at), (42.0, Some(1_800_100_000)));
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"rate_limit":{"primary_window":{"used_percent":7.5,"limit_window_seconds":18000,"reset_after_seconds":600},"secondary_window":{"used_percent":30,"limit_window_seconds":604800}}}"#,
+        )
+        .unwrap();
+        let (h5, d7) = parse_openai_usage_response(&v, now);
+        assert_eq!(h5.unwrap().resets_at, Some(now + 600));
+        assert_eq!(d7.unwrap().used_pct, 30.0);
+
+        // JWT payload {"exp": now + 3600} / {"exp": now + 30}, base64url without padding.
+        let jwt = |exp: i64| {
+            let payload = format!(r#"{{"exp":{}}}"#, exp);
+            let b64: String = {
+                const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                let bytes = payload.as_bytes();
+                let mut out = String::new();
+                for chunk in bytes.chunks(3) {
+                    let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (*b as u32) << (16 - 8 * i));
+                    for i in 0..(chunk.len() + 1) {
+                        out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                    }
+                }
+                out
+            };
+            format!("h.{}.s", b64)
+        };
+        let dir = std::env::temp_dir().join(format!("jatm-codex-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".codex")).unwrap();
+        let auth = dir.join(".codex").join("auth.json");
+        std::fs::write(&auth, format!(r#"{{"tokens":{{"access_token":"{}","account_id":"acct"}}}}"#, jwt(now + 3600))).unwrap();
+        let (tok, acct) = read_codex_oauth_token(&dir, now).unwrap();
+        assert_eq!((tok, acct.as_deref()), (jwt(now + 3600), Some("acct")));
+        std::fs::write(&auth, format!(r#"{{"tokens":{{"access_token":"{}"}}}}"#, jwt(now + 30))).unwrap();
+        assert!(read_codex_oauth_token(&dir, now).is_none()); // expires within a minute
+        std::fs::write(&auth, r#"{"OPENAI_API_KEY":"sk-x","tokens":null}"#).unwrap();
+        assert!(read_codex_oauth_token(&dir, now).is_none()); // API-key sign-in
         let _ = std::fs::remove_dir_all(&dir);
     }
 
