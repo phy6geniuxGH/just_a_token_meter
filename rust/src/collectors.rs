@@ -1807,6 +1807,149 @@ fn kill_tree(pid: u32) {
     let _ = pid;
 }
 
+// Opt-in Claude usage poll (online). Mirrors Python `poll_claude_usage`: Claude quota is shared
+// with claude.ai, the desktop app and cloud sessions, which leave no local logs. Asks the usage
+// endpoint Claude Code uses with Claude Code's own sign-in token. Read-only: the token is never
+// stored, logged or refreshed, is passed to curl on stdin (not the command line), and goes only to
+// api.anthropic.com.
+pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+pub const CLAUDE_USAGE_BETA: &str = "oauth-2025-04-20";
+pub const CLAUDE_POLL_MIN_SECS: i64 = 300;
+pub const CLAUDE_POLL_FORCE_MIN_SECS: i64 = 60;
+pub const CLAUDE_POLL_STALE_SECS: i64 = 540;
+pub const CLAUDE_POLL_BACKOFF_SECS: i64 = 900;
+
+/// Shared rule (Python & Rust `should_poll_claude_usage`) for the opt-in Claude usage poll.
+pub fn should_poll_claude_usage(now_ts: i64, last_attempt_ts: i64, newest_reading_ts: i64, backoff_until: i64, force: bool) -> bool {
+    if last_attempt_ts > 0 {
+        let min_gap = if force { CLAUDE_POLL_FORCE_MIN_SECS } else { CLAUDE_POLL_MIN_SECS };
+        if now_ts - last_attempt_ts < min_gap {
+            return false;
+        }
+    }
+    if force {
+        return true;
+    }
+    if now_ts < backoff_until {
+        return false;
+    }
+    newest_reading_ts <= 0 || now_ts - newest_reading_ts >= CLAUDE_POLL_STALE_SECS
+}
+
+/// Maps the usage response ({five_hour|seven_day: {utilization: 0-100, resets_at}}) to readings.
+pub fn parse_claude_usage_response(v: &Value, now_ts: i64) -> (Option<LiveQuotaReading>, Option<LiveQuotaReading>) {
+    let win = |k: &str| -> Option<LiveQuotaReading> {
+        let w = v.get(k)?;
+        let pct = w.get("utilization").and_then(Value::as_f64)?;
+        Some(LiveQuotaReading { rec_ts: now_ts, used_pct: pct.clamp(0.0, 100.0), resets_at: parse_ts(w.get("resets_at")) })
+    };
+    (win("five_hour"), win("seven_day"))
+}
+
+/// Claude Code's access token from ~/.claude/.credentials.json, or None if missing or expired.
+pub fn read_claude_oauth_token(home: &Path, now_ts: i64) -> Option<String> {
+    let text = fs::read_to_string(home.join(".claude").join(".credentials.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let oa = v.get("claudeAiOauth")?;
+    let token = oa.get("accessToken").and_then(Value::as_str).filter(|t| !t.is_empty())?;
+    if let Some(exp) = oa.get("expiresAt").and_then(Value::as_f64) {
+        if exp / 1000.0 <= (now_ts + 60) as f64 {
+            return None; // expired: Claude Code renews it on its next run; never refreshed here
+        }
+    }
+    Some(token.to_string())
+}
+
+#[derive(Default)]
+struct ClaudePollState {
+    attempt_ts: i64,
+    ok_ts: i64,
+    backoff_until: i64,
+    reading: Option<(Option<LiveQuotaReading>, Option<LiveQuotaReading>)>,
+}
+
+static CLAUDE_POLL: Mutex<Option<ClaudePollState>> = Mutex::new(None);
+
+fn curl_get_json_with_headers(url: &str, headers: &str) -> Option<Value> {
+    use std::io::Write;
+    let mut cmd = Command::new("curl");
+    // -H @- reads the headers (including the token) from stdin, so it never appears in the process list.
+    cmd.args(["-fsS", "--max-time", "6", "-H", "@-", url]);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn().ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        let _ = stdin.write_all(headers.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        log_warning(&format!("Claude usage poll failed: curl exit {:?}", out.status.code()));
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Opt-in: polls Claude usage when local readings are stale. Returns true when a fresh reading was stored.
+pub fn poll_claude_usage(force: bool) -> bool {
+    let Some(home) = dirs::home_dir() else { return false };
+    let now = chrono::Utc::now().timestamp();
+    let cache_ts = read_claude_cached_utilization(&home).filter(|c| c.fetched_exact).map(|c| c.fetched_ts).unwrap_or(0);
+    let (attempt, ok, backoff) = {
+        let g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|s| (s.attempt_ts, s.ok_ts, s.backoff_until)).unwrap_or((0, 0, 0))
+    };
+    if !should_poll_claude_usage(now, attempt, cache_ts.max(ok), backoff, force) {
+        return false;
+    }
+    let set = |f: &dyn Fn(&mut ClaudePollState)| {
+        let mut g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(ClaudePollState::default));
+    };
+    set(&|s| s.attempt_ts = now);
+    let Some(token) = read_claude_oauth_token(&home, now) else {
+        set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+        return false;
+    };
+    let headers = format!(
+        "Authorization: Bearer {}\nanthropic-beta: {}\nAccept: application/json\nUser-Agent: just-a-token-meter\n",
+        token, CLAUDE_USAGE_BETA
+    );
+    let parsed = curl_get_json_with_headers(CLAUDE_USAGE_URL, &headers).map(|v| parse_claude_usage_response(&v, now));
+    match parsed {
+        Some(r) if r.0.is_some() || r.1.is_some() => {
+            set(&|s| {
+                s.reading = Some(r.clone());
+                s.ok_ts = now;
+                s.backoff_until = 0;
+            });
+            true
+        }
+        _ => {
+            set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+            false
+        }
+    }
+}
+
+/// The last polled Claude reading, if the poll is on and has succeeded.
+pub fn claude_poll_reading() -> Option<(Option<LiveQuotaReading>, Option<LiveQuotaReading>)> {
+    CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.reading.clone())
+}
+
+/// Drops the last polled reading (used when the poll is switched off).
+pub fn clear_claude_usage_poll() {
+    let mut g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut() {
+        s.reading = None;
+        s.ok_ts = 0;
+    }
+}
+
 /// Auto CLI sync runs at most this often...
 pub const CLI_SYNC_MIN_SECS: i64 = 300;
 /// ...and only when Gemini was used since the last sync, or once this much time has passed.
@@ -2021,7 +2164,10 @@ pub fn collect_all_at(
 
 #[cfg(test)]
 mod quota_projection_tests {
-    use super::{calibrate_cap, project_quota_reading, should_auto_sync_cli};
+    use super::{
+        calibrate_cap, parse_claude_usage_response, project_quota_reading, read_claude_oauth_token,
+        should_auto_sync_cli, should_poll_claude_usage,
+    };
 
     const H: i64 = 3600;
     const D: i64 = 86400;
@@ -2134,6 +2280,41 @@ mod quota_projection_tests {
         let old = project_quota_reading(&[], 5 * H, now, now - 5400, Some(2.0), Some(now + H), 0.0, false, false).unwrap();
         assert_eq!(old.0, 2.0);
         assert!(!old.2, "a 90-minute-old reading keeps its value but is not live");
+    }
+
+    #[test]
+    fn claude_poll_rule() {
+        let now = 1_800_000_000i64;
+        // Same table as Python TestClaudeUsagePoll.test_rule_table.
+        assert!(should_poll_claude_usage(now, 0, 0, 0, false)); // never polled, no reading
+        assert!(!should_poll_claude_usage(now, 0, now - 100, 0, false)); // reading still fresh
+        assert!(should_poll_claude_usage(now, 0, now - 540, 0, false)); // reading 9 min old
+        assert!(!should_poll_claude_usage(now, now - 200, now - 3600, 0, false)); // polled 200 s ago
+        assert!(!should_poll_claude_usage(now, now - 400, now - 3600, now + 10, false)); // backing off
+        assert!(should_poll_claude_usage(now, now - 400, now - 3600, now + 10, true)); // manual refresh
+        assert!(!should_poll_claude_usage(now, now - 30, now - 3600, 0, true)); // manual, 30 s ago
+    }
+
+    #[test]
+    fn claude_usage_response_and_token() {
+        let now = 1_800_000_000i64;
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"five_hour":{"utilization":61.0,"resets_at":"2027-01-15T10:00:00Z"},"seven_day":{"utilization":19.0,"resets_at":null}}"#,
+        )
+        .unwrap();
+        let (h5, d7) = parse_claude_usage_response(&v, now);
+        let h5 = h5.unwrap();
+        assert_eq!((h5.rec_ts, h5.used_pct, h5.resets_at), (now, 61.0, Some(1_800_007_200)));
+        assert_eq!(d7.unwrap().resets_at, None);
+
+        let dir = std::env::temp_dir().join(format!("jatm-oauth-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let cred = dir.join(".claude").join(".credentials.json");
+        std::fs::write(&cred, format!(r#"{{"claudeAiOauth":{{"accessToken":"tok","expiresAt":{}}}}}"#, (now + 3600) * 1000)).unwrap();
+        assert_eq!(read_claude_oauth_token(&dir, now).as_deref(), Some("tok"));
+        std::fs::write(&cred, format!(r#"{{"claudeAiOauth":{{"accessToken":"tok","expiresAt":{}}}}}"#, (now + 30) * 1000)).unwrap();
+        assert_eq!(read_claude_oauth_token(&dir, now), None); // expires within a minute
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

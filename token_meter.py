@@ -110,7 +110,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.15.0"
+APP_VERSION = "0.1.15.1"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -222,6 +222,7 @@ def load_config() -> dict[str, Any]:
         "limits_initialized": True,
         "limits_version": 2,
         "live_cli_sync": False,
+        "claude_usage_poll": False,
         "check_updates": False,
         "hidden_providers": [],
         "theme": default_theme_config(),
@@ -1512,6 +1513,8 @@ class TokenMeterApp:
         self._peek_hide_job: str | None = None
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
         self.check_updates_enabled: bool = bool(self.cfg.get("check_updates", False))
+        # Opt-in online poll of Claude usage (reads Claude Code's sign-in token; see collectors).
+        self.claude_usage_poll: bool = bool(self.cfg.get("claude_usage_poll", False))
         self._cli_sync_running: bool = False
         self._last_cli_sync_ts: float = 0.0
         self._cli_sync_job: str | None = None
@@ -3546,7 +3549,33 @@ class TokenMeterApp:
         ).pack(side="right")
 
         upd_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
-        upd_row.grid(row=7, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
+        claude_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
+        claude_row.grid(row=7, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
+        claude_var = tk.BooleanVar(value=self.claude_usage_poll)
+
+        def _toggle_claude_poll() -> None:
+            self.claude_usage_poll = bool(claude_var.get())
+            self.cfg["claude_usage_poll"] = self.claude_usage_poll
+            save_config(self.cfg)
+            if not self.claude_usage_poll:
+                self.collector.clear_claude_usage_poll()
+            self.trigger_refresh()
+
+        tk.Checkbutton(
+            claude_row,
+            text="Claude usage poll (online, uses Claude Code sign-in, opt-in)",
+            variable=claude_var,
+            command=_toggle_claude_poll,
+            bg=self.palette.bg_card,
+            fg=self.palette.text_primary,
+            selectcolor=self.palette.bg_root,
+            activebackground=self.palette.bg_card,
+            activeforeground=self.palette.text_primary,
+            font=("Segoe UI", 8),
+            cursor="hand2",
+        ).pack(side="left")
+
+        upd_row.grid(row=8, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 4))
         upd_var = tk.BooleanVar(value=self.check_updates_enabled)
 
         def _toggle_upd() -> None:
@@ -3584,7 +3613,7 @@ class TokenMeterApp:
 
         # Display view choices: Bar Mode (% Left vs % Used) & Dashboard Look (Limits vs Classic)
         disp_row = tk.Frame(body, bg=self.palette.bg_card, padx=8, pady=6)
-        disp_row.grid(row=8, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
+        disp_row.grid(row=9, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 10))
 
         bar_sub = tk.Frame(disp_row, bg=self.palette.bg_card)
         bar_sub.pack(fill="x", pady=(0, 4))
@@ -3776,6 +3805,8 @@ class TokenMeterApp:
 
         def _worker() -> None:
             try:
+                if self.claude_usage_poll:
+                    self.collector.poll_claude_usage(force=self._manual_stage == "fetch")
                 summaries = self.collector.collect_all(tf)
                 self._result_queue.put((tf, summaries, None))
             except Exception as exc:
