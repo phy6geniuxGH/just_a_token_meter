@@ -27,3 +27,6 @@ rust/target/
 Thumbs.db
 .vscode/
 .idea/
+
+# Release notes are drafted locally and published with `gh release create --notes-file`
+docs/release_notes/
