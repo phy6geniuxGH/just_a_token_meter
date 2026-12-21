@@ -1,0 +1,18 @@
+{
+  "description": "Reading taken 90 min ago (2% of the 5h window, 10% weekly) and no local tokens since. Usage on claude.ai or cloud sessions leaves no local logs, so the old value is kept but must not be shown as live, and as_of carries the reading time.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "claude": {
+      "window_5h_tokens": 0,
+      "avail_5h_pct": 98.0,
+      "avail_7d_pct": 90.0,
+      "live_5h": false,
+      "live_7d": false,
+      "as_of_5h": 1799994600,
+      "as_of_7d": 1799994600,
+      "resets_5h_at": 1800010800,
+      "resets_7d_at": 1800432000
+    }
+  }
+}

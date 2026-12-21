@@ -76,6 +76,8 @@ To keep `% left` and reset clocks accurate without compromising offline privacy,
    - `_compute_fixed_window()` / `compute_fixed_window()` walks recent events chronologically to reconstruct fixed-anchor 5h and 7d blocks (hour-snapped for Claude, exact-timestamp for Google AI). Once a block's end passes, usage resets to `0` (`100% left`) until a new request opens the next block.
    - Calibrated default token caps: **Claude** `110M / 700M`, **Google AI** `75M / 350M` (customizable or one-click auto-calibrated via `CAP▾` using official `% left`).
 
+**Freshness rule:** a server reading is shown as live (no `~`) only while it is under 10 minutes old (`LIVE_MAX_AGE_SECS`). Quotas are shared with surfaces that leave no local logs (claude.ai, the desktop app, cloud sessions), so an older reading keeps its value but shows `~` and `as of HH:MM` (the time the reading was taken) until the provider is polled again. Inferred `100% left` bars with no server reading are never live.
+
 ---
 
 ## 4. Python UI Modules
