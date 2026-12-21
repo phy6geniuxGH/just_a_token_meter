@@ -1720,9 +1720,32 @@ fn read_orca_file(path: &Path) -> LiveQuotaMap {
     out
 }
 
+/// Appends a warning to `<config dir>/token_meter/token_meter.log` (the Rust counterpart of the
+/// Python app's token_meter.log). The file is restarted once it passes 256 KB.
+pub fn log_warning(msg: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(dir) = dirs::config_dir().map(|d| d.join("token_meter")) else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("token_meter.log");
+    if fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        let _ = fs::rename(&path, dir.join("token_meter.log.1"));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = std::io::Write::write_all(
+            &mut f,
+            format!("{} WARNING {}\n", Local::now().format("%Y-%m-%d %H:%M:%S"), msg).as_bytes(),
+        );
+    }
+}
+
 /// Runs `cmd`, returning its stdout if it exits successfully within `timeout`; a hung process is
 /// killed (Python uses `subprocess.run(..., timeout=15)`).
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    let cmd_name = cmd.get_program().to_owned();
     cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -1739,6 +1762,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                log_warning(&format!("{:?} did not finish within {:?} and was stopped", cmd_name, timeout));
                 break None;
             }
         }
@@ -1908,7 +1932,13 @@ pub fn collect_all_at(
 
     // Each provider is isolated: a panic in one collector must not hide the others.
     let guarded = |f: &dyn Fn() -> Option<AgentSummary>| -> Option<AgentSummary> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(v) => v,
+            Err(_) => {
+                log_warning("a provider collector panicked; other providers are unaffected");
+                None
+            }
+        }
     };
     let mut out = Vec::new();
     if home.join(".claude").exists() {

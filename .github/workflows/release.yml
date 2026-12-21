@@ -28,8 +28,21 @@ jobs:
     # Same tests as every push (ci.yml); binaries build only if they pass.
     uses: ./.github/workflows/ci.yml
 
+  version:
+    # The tag being released must equal APP_VERSION (token_meter.py and rust/src/main.rs).
+    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches app version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: python3 -m unittest tests.test_version_consistency -v
+
   build:
-    needs: test
+    needs: [test, version]
+    # Manual runs from a branch skip the version job; still build.
+    if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: write
     strategy:
@@ -65,18 +78,29 @@ jobs:
         working-directory: rust
         run: cargo build --release
 
-      - name: Stage artifact
+      - name: Stage artifact and SHA-256 checksum
         shell: bash
-        run: cp "rust/target/release/${{ matrix.bin }}" "${{ matrix.artifact }}"
+        run: |
+          cp "rust/target/release/${{ matrix.bin }}" "${{ matrix.artifact }}"
+          if command -v sha256sum >/dev/null; then
+            sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
+          fi
+          cat "${{ matrix.artifact }}.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          path: |
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256
 
       - name: Attach binary to GitHub Release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.release.tag_name || github.ref_name }}
-          files: ${{ matrix.artifact }}
+          files: |
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256

@@ -143,6 +143,8 @@ Stored locally next to `token_meter.py` (excluded from Git via `.gitignore`):
 
 `.github/workflows/release.yml` builds native Rust binaries when a GitHub Release is **published** (the normal path: `gh release create vX.Y.Z.W` creates the tag through the API, which does not fire a tag `push` event), when a `v*` tag is pushed with `git push origin vX.Y.Z.W`, or manually (`gh workflow run release.yml --ref vX.Y.Z.W`):
 - **Test gate:** the `test` job reuses `.github/workflows/ci.yml` (Python suite and `cargo test`); binaries build only if it passes. `ci.yml` also runs on every push and pull request.
+- **Version check:** on a release, `tests/test_version_consistency.py` checks that the tag equals `APP_VERSION` in `token_meter.py` and `rust/src/main.rs`, and that `rust/Cargo.toml` carries its first three parts. Each binary ships with a `.sha256` checksum file.
+- **Logs:** warnings and errors that used to be ignored go to `token_meter.log` next to `config.json` (Python) or `<config folder>/token_meter/token_meter.log` (Rust), capped at about 256 KB.
 - **Parity fixtures:** `tests/fixtures/parity/<case>/` holds a fake home folder and `case.json` (fixed clock, expected results). `tests/test_parity_fixtures.py` and the Rust `parity_fixtures` test run the same cases, so a Python vs Rust difference fails CI. Add a case whenever a collector changes.
 - **Matrix:** `windows-latest` (`TokenMeter-Windows.exe`), `macos-latest` (`TokenMeter-macOS`), `ubuntu-latest` (`TokenMeter-Linux`).
 - **Optimizations:** `Swatinem/rust-cache@v2` (`workspaces: rust`), `fail-fast: false`, and immediate per-OS binary upload via `softprops/action-gh-release@v2` so Windows and Linux attach as soon as they finish without waiting on macOS runner queues.
