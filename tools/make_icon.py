@@ -138,6 +138,7 @@ def sd_tapered_segment(x: float, y: float, ax: float, ay: float, bx: float, by: 
 
 # Final icon (variant F) eye: larger red iris, thin negative gap
 IRIS_R, IRIS_GAP = 19.0, 3.5
+TILE_RADIUS = 30.0  # rounded-square tile corner (earlier drafts used 52)
 GAUGE_STOPS = [SKY, GREEN, AMBER, RED]
 
 
@@ -149,7 +150,7 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     A pointed red hand overlaps the gauge. Returns layers (colour, coverage) bottom to top.
     """
     layers: list[tuple[tuple[float, ...], float]] = []
-    d_tile = sd_circle(x, y, 122)
+    d_tile = sd_round_rect(x, y, 120, 120, TILE_RADIUS)
     layers.append((_hex(TILE_EDGE), _aa(d_tile, px)))
     layers.append((_hex(BG_TILE), _aa(d_tile + 5, px)))
     k = 1.17  # design scale of the eye group
@@ -160,7 +161,15 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     # Tangent of the lens' lower curve at its right tip (lower arc centred at (0, -c), y down)
     tn = math.hypot(c, EYE_A)
     cut_dir = (-c / tn, EYE_A / tn)
-    r_brow, a_l, a_r, w_l, w_r = r_lens + 33.0, math.radians(155), math.radians(26), 4.0, 28.0
+    r_brow, a_l, w_l, w_r = r_lens + 33.0, math.radians(155), 4.0, 28.0
+    # The flat end continues the lens' lower curve as a straight line from its right vertex
+    # (EYE_A, 0): find where that line meets the gauge centre line and end the taper there.
+    ux, uy = -cut_dir[0], -cut_dir[1]  # up and to the right from the vertex
+    bx, by = EYE_A, -c  # vertex relative to the gauge centre (0, c)
+    qb = 2 * (bx * ux + by * uy)
+    qc = bx * bx + by * by - r_brow * r_brow
+    s_hit = (-qb + math.sqrt(qb * qb - 4 * qc)) / 2
+    a_r = math.atan2(-(by + uy * s_hit), bx + ux * s_hit)
     d_brow, u = sd_eyebrow(ex, ey, c, r_brow, a_l, a_r, w_l, w_r, cut_dir)
     col = _ramp(u, GAUGE_STOPS)
     a = 0.28 + 0.72 * u
@@ -184,7 +193,7 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
     layers.append((_hex(PUPIL), _aa(d_hand - 1.6, gpx)))  # thin dark outline so it reads on red
     layers.append((_hex(RED), _aa(d_hand, gpx)))
     layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, IRIS_R + IRIS_GAP), gpx)))
-    layers.append((_hex(RED), _aa(sd_circle(ex, ey, IRIS_R), gpx)))
+    layers.append((_hex(WHITE), _aa(sd_circle(ex, ey, IRIS_R), gpx)))
     return layers, None
 
 
