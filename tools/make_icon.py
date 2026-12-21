@@ -101,50 +101,74 @@ EYE_A, EYE_B, PUPIL_R, EYE_GAP = 50.0, 27.0, 13.0, 6.5
 
 
 def sd_eyebrow(x: float, y: float, cy: float, radius: float, a_left: float, a_right: float,
-               w_left: float, w_right: float) -> tuple[float, float]:
+               w_left: float, w_right: float, cut_dir: tuple[float, float]) -> tuple[float, float]:
     """Tapered arc concentric with a circle centred at (0, cy) (y down).
 
-    Returns (signed distance, u) where u runs 0 at the thin left end to 1 at the thick right end.
-    Angles are math angles (CCW from +x, y up) with a_left > a_right.
+    Thin round cap at `a_left`; the thick right end is cut flat along `cut_dir` (a unit vector,
+    y down) through the centre-line point at `a_right`. Returns (signed distance, u) with u = 0 at
+    the left end and 1 at the cut. Angles are math angles (CCW from +x, y up), a_left > a_right.
     """
     ang = math.atan2(-(y - cy), x)
     u = (a_left - ang) / (a_left - a_right)
-    if 0.0 <= u <= 1.0:
-        hw = (w_left + (w_right - w_left) * u) / 2.0
-        return abs(math.hypot(x, y - cy) - radius) - hw, u
-    # Round cap on the thin left end, flat (radial) cut on the thick right end
-    lx, ly = radius * math.cos(a_left), cy - radius * math.sin(a_left)
-    d_left = math.hypot(x - lx, y - ly) - w_left / 2.0
-    ca, sa = math.cos(a_right), -math.sin(a_right)
-    r0, r1 = radius - w_right / 2.0, radius + w_right / 2.0
-    d_right = sd_segment(x, y, r0 * ca, cy + r0 * sa, r1 * ca, cy + r1 * sa, 0.0)
-    return (d_left, 0.0) if d_left < d_right else (d_right, 1.0)
+    if u < 0.0:
+        lx, ly = radius * math.cos(a_left), cy - radius * math.sin(a_left)
+        return math.hypot(x - lx, y - ly) - w_left / 2.0, 0.0
+    if u > 1.5:  # far side of the circle, nowhere near the gauge
+        return 1e9, 1.0
+    uc = min(u, 1.0)
+    hw = (w_left + (w_right - w_left) * uc) / 2.0
+    d_band = abs(math.hypot(x, y - cy) - radius) - hw
+    # Half-plane beyond the cut line (normal points away from the arc body)
+    px_, py_ = radius * math.cos(a_right), cy - radius * math.sin(a_right)
+    nx, ny = -cut_dir[1], cut_dir[0]
+    tx_, ty_ = math.cos(a_right - 0.1) * radius - px_, cy - math.sin(a_right - 0.1) * radius - py_
+    if nx * tx_ + ny * ty_ < 0:  # orient the normal towards the far (clockwise) side
+        nx, ny = -nx, -ny
+    d_cut = (x - px_) * nx + (y - py_) * ny
+    return max(d_band, d_cut), uc
+
+
+def sd_tapered_segment(x: float, y: float, ax: float, ay: float, bx: float, by: float,
+                       r_a: float, r_b: float) -> float:
+    """Segment whose half width runs from r_a at A to r_b at B (pointed when r_b = 0)."""
+    px_, py_, dx, dy = x - ax, y - ay, bx - ax, by - ay
+    h = max(0.0, min(1.0, (px_ * dx + py_ * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px_ - dx * h, py_ - dy * h) - (r_a + (r_b - r_a) * h)
+
+
+# Final icon (variant F) eye: larger red iris, thin negative gap
+IRIS_R, IRIS_GAP = 19.0, 3.5
+GAUGE_STOPS = [SKY, GREEN, AMBER, RED]
 
 
 def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[float, ...], float]], None]:
-    """Final icon: round tile, simple punched eye, tapered gradient 'eyebrow' meter.
+    """Final icon: round tile, punched eye with a red iris, tapered gradient 'eyebrow' gauge.
 
-    The eyebrow is concentric with the lens' upper arc, thin and faint on the left, thick and
-    opaque on the right (speed). Returns layers (colour, coverage) bottom to top.
+    The gauge is concentric with the lens' upper arc, thin and faint on the left, thick and
+    opaque on the right (speed), cut flat parallel to the lens' lower curve at its right tip.
+    A pointed red hand overlaps the gauge. Returns layers (colour, coverage) bottom to top.
     """
     layers: list[tuple[tuple[float, ...], float]] = []
     d_tile = sd_circle(x, y, 122)
     layers.append((_hex(TILE_EDGE), _aa(d_tile, px)))
     layers.append((_hex(BG_TILE), _aa(d_tile + 5, px)))
-    k = 1.32  # design scale of the eye group
+    k = 1.17  # design scale of the eye group
     ex, ey = x / k, y / k  # eye centred on the round tile
     gpx = px / k
     c = (EYE_A * EYE_A - EYE_B * EYE_B) / (2.0 * EYE_B)
     r_lens = c + EYE_B
-    r_brow, a_l, a_r, w_l, w_r = r_lens + 30.0, math.radians(155), math.radians(28), 3.0, 17.0
-    d_brow, u = sd_eyebrow(ex, ey, c, r_brow, a_l, a_r, w_l, w_r)
-    col = _ramp(u, [SKY, GREEN, AMBER])
+    # Tangent of the lens' lower curve at its right tip (lower arc centred at (0, -c), y down)
+    tn = math.hypot(c, EYE_A)
+    cut_dir = (-c / tn, EYE_A / tn)
+    r_brow, a_l, a_r, w_l, w_r = r_lens + 33.0, math.radians(155), math.radians(26), 4.0, 28.0
+    d_brow, u = sd_eyebrow(ex, ey, c, r_brow, a_l, a_r, w_l, w_r, cut_dir)
+    col = _ramp(u, GAUGE_STOPS)
     a = 0.28 + 0.72 * u
     layers.append((col, _aa(d_brow, gpx) * a))
-    # Meter hand: from just outside the eye (keeps the gap) towards the eyebrow at the icon load
+    # Pointed red hand from just outside the eye, overlapping the gauge
     load = 0.62
     a_hand = a_l - load * (a_l - a_r)
-    tip_r = r_brow - (w_l + (w_r - w_l) * load) / 2.0 - 3.0
+    tip_r = r_brow + (w_l + (w_r - w_l) * load) / 2.0 - 2.0
     tx, ty = tip_r * math.cos(a_hand), c - tip_r * math.sin(a_hand)
     dist = math.hypot(tx, ty)
     dx, dy = tx / dist, ty / dist
@@ -156,9 +180,11 @@ def render_eye_brow(x: float, y: float, px: float) -> tuple[list[tuple[tuple[flo
         else:
             hi = mid
     s0 = hi + 4.0
-    layers.append((_hex(WHITE), _aa(sd_segment(ex, ey, s0 * dx, s0 * dy, tx, ty, 3.8), gpx)))
-    layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, PUPIL_R + EYE_GAP), gpx)))
-    layers.append((_hex(SKY), _aa(sd_circle(ex, ey, PUPIL_R), gpx)))
+    d_hand = sd_tapered_segment(ex, ey, s0 * dx, s0 * dy, tx, ty, 4.6, 0.0)
+    layers.append((_hex(PUPIL), _aa(d_hand - 1.6, gpx)))  # thin dark outline so it reads on red
+    layers.append((_hex(RED), _aa(d_hand, gpx)))
+    layers.append((_hex(SCLERA), _aa(sd_punched_eye(ex, ey, EYE_A, EYE_B, IRIS_R + IRIS_GAP), gpx)))
+    layers.append((_hex(RED), _aa(sd_circle(ex, ey, IRIS_R), gpx)))
     return layers, None
 
 
