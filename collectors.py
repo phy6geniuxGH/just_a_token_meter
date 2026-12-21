@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import re
@@ -22,6 +23,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+
+# Errors that used to be swallowed silently are logged here; the app writes WARNING+ to
+# token_meter.log next to config.json (see token_meter.setup_logging).
+log = logging.getLogger("token_meter.collectors")
 
 TIMEFRAMES = ("5h", "today", "7d", "30d", "all")
 TIMEFRAME_LABELS = {
@@ -593,7 +598,8 @@ class UsageCollector:
         out: dict[str, dict[str, tuple[float, float, float | None]]] = {}
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            log.warning("could not read Orca readings %s: %s", path, exc)
             data = None
         series = data.get("series") if isinstance(data, dict) else None
         if isinstance(series, dict):
@@ -629,7 +635,8 @@ class UsageCollector:
                     rec_ts = _parse_iso_timestamp(last[0]) or 0.0
                     used_pct = max(0.0, min(100.0, float(last[1])))
                     resets_at = _parse_iso_timestamp(last[2]) if len(last) >= 3 and last[2] else None
-                except (TypeError, ValueError):
+                except (TypeError, ValueError) as exc:
+                    log.warning("skipped malformed Orca series %r: %s", key, exc)
                     continue
                 prev = out.get(agent, {}).get(win)
                 if prev is None or rec_ts >= prev[0]:
@@ -683,8 +690,8 @@ class UsageCollector:
                     if gem_map:
                         self._live_cli_quotas["gemini"] = gem_map
                         synced["gemini"] = True
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - optional CLI, never fatal
+                log.warning("agy usage sync failed: %s", exc)
         return synced
 
     def _apply_live_cache_overrides(
@@ -774,7 +781,10 @@ class UsageCollector:
                         if cap > 0.0 and ts > 0.0:
                             out[str(key)] = {"cap": cap, "ts": ts}
             return out
-        except (OSError, ValueError, TypeError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("could not read %s: %s", self.state_path, exc)
             return {}
 
     def _save_cap_store(self) -> None:
@@ -784,8 +794,8 @@ class UsageCollector:
             tmp = self.state_path.with_name(self.state_path.name + ".tmp")
             tmp.write_text(json.dumps({"calibrated_caps": self._cap_store}, indent=2), encoding="utf-8")
             os.replace(tmp, self.state_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            log.warning("could not save %s: %s", self.state_path, exc)
 
     def _calibrated_cap(
         self,
@@ -855,7 +865,8 @@ class UsageCollector:
                             "resets_at": _parse_iso_timestamp(w.get("resets_at")),
                         }
                 result = out
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - file may be mid-write by Claude Code
+            log.warning("could not read ~/.claude.json usage cache: %s", exc)
             result = None
         self._claude_meta_cache.put(path, result)
         return result
@@ -1312,8 +1323,8 @@ class UsageCollector:
                     self._add_model_tokens(summary.model_usage, "codex", m_str, tok)
                     if m_str:
                         raw_model_totals[m_str] = raw_model_totals.get(m_str, 0) + tok
-            except (sqlite3.Error, OSError):
-                pass
+            except (sqlite3.Error, OSError) as exc:
+                log.warning("could not read Codex state database %s: %s", db_path.name, exc)
 
         summary.sessions_count = active_sessions
         if raw_model_totals:
@@ -1809,6 +1820,7 @@ class UsageCollector:
                     if s.window_7d_tokens > 0 or s.total_tokens > 0:
                         results.append(s)
             except Exception:  # noqa: BLE001 - isolation boundary per provider
+                log.exception("collecting %s failed; other providers are unaffected", provider)
                 continue
         return results
 

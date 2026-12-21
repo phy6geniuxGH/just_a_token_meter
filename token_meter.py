@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
+import logging.handlers
 import math
+import os
 import pathlib
 import queue
 import sys
@@ -91,7 +94,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.14.0"
+APP_VERSION = "0.1.14.1"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -240,8 +243,8 @@ def load_config() -> dict[str, Any]:
                     merged_theme.update(data["theme"])
                     data["theme"] = merged_theme
                 defaults.update(data)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - a broken config falls back to defaults
+        log.warning("could not read %s, using defaults: %s", CONFIG_PATH, exc)
     if defaults["timeframe"] not in TIMEFRAMES:
         defaults["timeframe"] = "5h"
     if not isinstance(defaults["opacity_idx"], int) or not (
@@ -345,11 +348,32 @@ def get_work_area(
     return (0, 0, sw, sh - 48)
 
 
-def save_config(cfg: dict[str, Any]) -> None:
+LOG_PATH = APP_DIR / "token_meter.log"
+log = logging.getLogger("token_meter")
+
+
+def setup_logging() -> None:
+    """Writes warnings and errors (previously swallowed) to token_meter.log (max ~512 KB)."""
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=256 * 1024, backupCount=1, encoding="utf-8"
+        )
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger("token_meter")
+    root.addHandler(handler)
+    root.setLevel(logging.WARNING)
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    """Saves config atomically: a crash mid-write can no longer leave a truncated config.json."""
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_PATH)
+    except Exception as exc:  # noqa: BLE001 - settings save must never crash the widget
+        log.warning("could not save %s: %s", CONFIG_PATH, exc)
 
 
 class HoverTooltip:
@@ -3739,6 +3763,7 @@ class TokenMeterApp:
                 summaries = self.collector.collect_all(tf)
                 self._result_queue.put((tf, summaries, None))
             except Exception as exc:
+                log.exception("refresh failed")
                 self._result_queue.put((tf, None, str(exc)))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -4224,6 +4249,7 @@ class TokenMeterApp:
 
 
 def main() -> None:
+    setup_logging()
     app = TokenMeterApp()
     app.run()
 
