@@ -59,6 +59,9 @@ from status_logic import (  # noqa: F401 - re-exported for compatibility
     compute_mascot_eye_mood,
     compute_quota_status_message,
     compute_weekly_pace_guardrail,
+    dock_edge_for,
+    docked_position,
+    peek_geometry,
     REFRESH_IDLE_TOOLTIP,
     REFRESH_MIN_SPIN_SECS,
     REFRESH_SPINNER_FRAMES,
@@ -1503,6 +1506,8 @@ class TokenMeterApp:
         self.edge_peek: bool = bool(self.cfg.get("edge_peek", False))
         self._docked_edge: str | None = None
         self._dock_full_x: int | None = None
+        # Full (x, y, w, h) to restore when a peek-hidden window is shown again
+        self._dock_full_geom: tuple[int, int, int, int] | None = None
         self._is_peeking_hidden: bool = False
         self._peek_hide_job: str | None = None
         self.live_cli_sync: bool = bool(self.cfg.get("live_cli_sync", False))
@@ -1640,19 +1645,18 @@ class TokenMeterApp:
         x = self.root.winfo_x()
         y = self.root.winfo_y()
         w = max(340, self.root.winfo_width() or self.window_width)
+        h = max(1, self.root.winfo_height())
         self._is_peeking_hidden = False
         self._docked_edge = None
+        self._dock_full_geom = None
         if self.edge_peek:
-            wl, wt, wr, wb = get_work_area(self.root, point=(x + w // 2, y + 40))
-            if abs(x - wl) <= 24:
-                x = wl
-                self._docked_edge = "left"
+            work = get_work_area(self.root, point=(x + w // 2, y + min(40, h // 2)))
+            edge = dock_edge_for(x, y, w, h, work)
+            if edge:
+                x, y = docked_position(edge, x, y, w, h, work)
+                self._docked_edge = edge
                 self._dock_full_x = x
-                self.root.geometry(f"+{x}+{y}")
-            elif abs((x + w) - wr) <= 24:
-                x = wr - w
-                self._docked_edge = "right"
-                self._dock_full_x = x
+                self._dock_full_geom = (x, y, w, h)
                 self.root.geometry(f"+{x}+{y}")
         self.cfg["x"] = x
         self.cfg["y"] = y
@@ -1691,12 +1695,12 @@ class TokenMeterApp:
             rw, rh = self.root.winfo_width(), self.root.winfo_height()
             if rx <= px <= rx + rw and ry <= py <= ry + rh:
                 return
-            wl, _wt, wr, _wb = get_work_area(self.root, point=(rx + rw // 2, ry + 40))
-            peek_strip = 14
+            work = get_work_area(self.root, point=(rx + rw // 2, ry + min(40, rh // 2)))
             self._dock_full_x = rx
-            new_x = (wl - rw + peek_strip) if self._docked_edge == "left" else (wr - peek_strip)
+            self._dock_full_geom = (rx, ry, rw, rh)
+            nx, ny, nw, nh = peek_geometry(self._docked_edge, rx, ry, rw, rh, work)
             self._is_peeking_hidden = True
-            self.root.geometry(f"+{new_x}+{ry}")
+            self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
         except Exception:
             pass
 
@@ -1705,17 +1709,17 @@ class TokenMeterApp:
         if not self._is_peeking_hidden:
             return
         try:
-            ry = self.root.winfo_y()
-            rw = max(340, self.root.winfo_width() or self.window_width)
-            wl, _wt, wr, _wb = get_work_area(self.root)
-            if self._dock_full_x is not None:
-                nx = self._dock_full_x
-            elif self._docked_edge == "left":
-                nx = wl
-            else:
-                nx = wr - rw
             self._is_peeking_hidden = False
-            self.root.geometry(f"+{nx}+{ry}")
+            if self._dock_full_geom is not None:
+                fx, fy, fw, fh = self._dock_full_geom
+                self.root.geometry(f"{fw}x{fh}+{fx}+{fy}")
+            else:
+                rw = max(340, self.root.winfo_width() or self.window_width)
+                rh = max(1, self.root.winfo_height())
+                rx, ry = self.root.winfo_x(), self.root.winfo_y()
+                work = get_work_area(self.root)
+                nx, ny = docked_position(self._docked_edge or "", rx, ry, rw, rh, work)
+                self.root.geometry(f"+{nx}+{ny}")
         except Exception:
             self._is_peeking_hidden = False
 
@@ -3169,10 +3173,22 @@ class TokenMeterApp:
             else:
                 h = min(work_h, natural_h)
 
+        if self._is_peeking_hidden and self._dock_full_geom is not None:
+            # Hidden peek strip: remember the new full size, leave the strip where it is
+            fx, fy, _fw, _fh = self._dock_full_geom
+            if self._docked_edge == "bottom":
+                fy = wb - h
+            self._dock_full_geom = (fx, fy, w, h)
+            self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+            return
         x = self.root.winfo_x()
         y = self.root.winfo_y()
+        if self.edge_peek and self._docked_edge in ("top", "bottom"):
+            # Stay flush with the docked edge (the bottom edge already sits above the taskbar)
+            y = wt if self._docked_edge == "top" else wb - h
+            self._dock_full_geom = (x, y, w, h)
         # Keep widget strictly within its current monitor's usable work area
-        if y + h > wb - 8:
+        elif y + h > wb - 8:
             y = max(wt + 4, wb - h - 8)
         elif y < wt:
             y = wt + 4

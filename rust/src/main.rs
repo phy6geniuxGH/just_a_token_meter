@@ -35,6 +35,113 @@ const PANEL_BORDER_W: f32 = 2.0;
 const SUB_PANEL_RADIUS: u8 = 6; // Limits sub-cards inside a provider card
 const SUB_PANEL_BORDER_W: f32 = 1.0;
 
+// Edge snap + auto-hide peek (shared rule, mirrors status_logic.py)
+const DOCK_SNAP_PX: f32 = 24.0;
+const PEEK_STRIP_PX: f32 = 14.0;
+const PEEK_HIDE_DELAY: Duration = Duration::from_millis(650);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Work-area edge the window is within `threshold` of; nearest wins, ties prefer left/right.
+/// `work` is [left, top, right, bottom] and excludes the taskbar.
+fn dock_edge_for(x: f32, y: f32, w: f32, h: f32, work: [f32; 4], threshold: f32) -> Option<DockEdge> {
+    let [wl, wt, wr, wb] = work;
+    let cands = [
+        (DockEdge::Left, (x - wl).abs()),
+        (DockEdge::Right, ((x + w) - wr).abs()),
+        (DockEdge::Top, (y - wt).abs()),
+        (DockEdge::Bottom, ((y + h) - wb).abs()),
+    ];
+    let mut best = cands[0];
+    for c in cands.iter().skip(1) {
+        if c.1 < best.1 {
+            best = *c;
+        }
+    }
+    if best.1 <= threshold {
+        Some(best.0)
+    } else {
+        None
+    }
+}
+
+/// Window position flush against `edge` (the other coordinate is kept).
+fn docked_position(edge: DockEdge, x: f32, y: f32, w: f32, h: f32, work: [f32; 4]) -> (f32, f32) {
+    let [wl, wt, wr, wb] = work;
+    match edge {
+        DockEdge::Left => (wl, y),
+        DockEdge::Right => (wr - w, y),
+        DockEdge::Top => (x, wt),
+        DockEdge::Bottom => (x, wb - h),
+    }
+}
+
+/// (x, y, w, h) of the hidden peek strip: left/right slide off-screen, top/bottom collapse
+/// to a strip on that edge (the bottom strip sits just above the taskbar).
+fn peek_geometry(
+    edge: DockEdge,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    work: [f32; 4],
+    strip: f32,
+) -> (f32, f32, f32, f32) {
+    let [wl, wt, wr, wb] = work;
+    match edge {
+        DockEdge::Left => (wl - w + strip, y, w, h),
+        DockEdge::Right => (wr - strip, y, w, h),
+        DockEdge::Top => (x, wt, w, strip),
+        DockEdge::Bottom => (x, wb - strip, w, strip),
+    }
+}
+
+#[cfg(windows)]
+fn os_work_area_px() -> Option<[f32; 4]> {
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut std::ffi::c_void, win_ini: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut r = WinRect { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: SPI_GETWORKAREA writes one RECT into the buffer we pass.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut r as *mut WinRect as *mut std::ffi::c_void, 0) };
+    if ok != 0 {
+        Some([r.left as f32, r.top as f32, r.right as f32, r.bottom as f32])
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn os_work_area_px() -> Option<[f32; 4]> {
+    None
+}
+
+/// Work area in egui points: the Windows work area (primary monitor, taskbar excluded) or the
+/// whole monitor elsewhere.
+fn work_area_points(ctx: &egui::Context) -> Option<[f32; 4]> {
+    let (ppp, monitor) = ctx.input(|i| (i.viewport().native_pixels_per_point, i.viewport().monitor_size));
+    if let Some(px) = os_work_area_px() {
+        let s = ppp.unwrap_or(1.0).max(0.1);
+        return Some([px[0] / s, px[1] / s, px[2] / s, px[3] / s]);
+    }
+    monitor.map(|m| [0.0, 0.0, m.x, m.y])
+}
+
 // Header refresh button (shared rule, mirrors status_logic.py)
 const REFRESH_SPINNER_FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
 const REFRESH_MIN_SPIN: Duration = Duration::from_millis(600);
@@ -477,6 +584,9 @@ struct TokenMeterApp {
     notify_on_refresh: bool,
     edge_peek: bool,
     peek_collapsed: bool,
+    // Full window rect (x, y, w, h) restored when the peek strip is hovered
+    dock_full: Option<(f32, f32, f32, f32)>,
+    unhovered_since: Option<Instant>,
     compact: bool,
     always_on_top: bool,
     theme_mode: ThemeMode,
@@ -531,6 +641,8 @@ impl TokenMeterApp {
             notify_on_refresh: false,
             edge_peek: false,
             peek_collapsed: false,
+            dock_full: None,
+            unhovered_since: None,
             compact: false,
             always_on_top: true,
             theme_mode: ThemeMode::Single,
@@ -1546,16 +1658,42 @@ impl eframe::App for TokenMeterApp {
             // Optional Edge Auto-Hide Peek: collapse to a thin hoverable strip when pointer leaves
             if self.edge_peek {
                 let hovered = ctx.input(|i| i.pointer.has_pointer());
-                if !hovered && !self.peek_collapsed && !self.compact {
-                    self.peek_collapsed = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(396.0, 34.0)));
-                } else if hovered && self.peek_collapsed {
-                    self.peek_collapsed = false;
-                    let target_h = if self.compact { 104.0 } else { 820.0 };
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(396.0, target_h)));
+                if hovered {
+                    self.unhovered_since = None;
+                    if self.peek_collapsed {
+                        self.peek_collapsed = false;
+                        if let Some((fx, fy, fw, fh)) = self.dock_full {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(fx, fy)));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(fw, fh)));
+                        }
+                    }
+                } else if !self.peek_collapsed {
+                    let since = *self.unhovered_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= PEEK_HIDE_DELAY {
+                        self.unhovered_since = None;
+                        // Hide only when the window sits on (or within 24 px of) a work-area edge
+                        let rect = ctx.input(|i| i.viewport().outer_rect);
+                        if let (Some(r), Some(work)) = (rect, work_area_points(ctx)) {
+                            let (x, y, w, h) = (r.min.x, r.min.y, r.width(), r.height());
+                            if let Some(edge) = dock_edge_for(x, y, w, h, work, DOCK_SNAP_PX) {
+                                let (dx, dy) = docked_position(edge, x, y, w, h, work);
+                                self.dock_full = Some((dx, dy, w, h));
+                                let (px, py, pw, ph) = peek_geometry(edge, dx, dy, w, h, work, PEEK_STRIP_PX);
+                                self.peek_collapsed = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(px, py)));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(pw, ph)));
+                            }
+                        }
+                    } else {
+                        ctx.request_repaint_after(PEEK_HIDE_DELAY);
+                    }
                 }
             } else if self.peek_collapsed {
                 self.peek_collapsed = false;
+                if let Some((fx, fy, fw, fh)) = self.dock_full {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(fx, fy)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(fw, fh)));
+                }
             }
             // Reinforced thicker curved borders at the 4 rounded corners
             let full_rect = ui.max_rect().expand(9.5);
@@ -2495,6 +2633,36 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(TokenMeterApp::new()))),
     )
+}
+
+#[cfg(test)]
+mod edge_snap_tests {
+    use super::*;
+
+    const WORK: [f32; 4] = [0.0, 0.0, 1920.0, 1032.0];
+    const W: f32 = 396.0;
+    const H: f32 = 600.0;
+
+    #[test]
+    fn edges_match_python() {
+        assert_eq!(dock_edge_for(700.0, 200.0, W, H, WORK, DOCK_SNAP_PX), None);
+        assert_eq!(dock_edge_for(10.0, 200.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Left));
+        assert_eq!(dock_edge_for(1920.0 - W - 20.0, 200.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Right));
+        assert_eq!(dock_edge_for(700.0, 15.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Top));
+        assert_eq!(dock_edge_for(700.0, 1032.0 - H - 5.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Bottom));
+        assert_eq!(dock_edge_for(20.0, 4.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Top));
+        assert_eq!(dock_edge_for(10.0, 10.0, W, H, WORK, DOCK_SNAP_PX), Some(DockEdge::Left));
+        assert_eq!(dock_edge_for(700.0, 1080.0 - H, W, H, WORK, DOCK_SNAP_PX), None);
+    }
+
+    #[test]
+    fn peek_geometry_matches_python() {
+        assert_eq!(docked_position(DockEdge::Bottom, 700.0, 420.0, W, H, WORK), (700.0, 1032.0 - H));
+        assert_eq!(peek_geometry(DockEdge::Left, 0.0, 200.0, W, H, WORK, PEEK_STRIP_PX), (14.0 - W, 200.0, W, H));
+        assert_eq!(peek_geometry(DockEdge::Right, 1524.0, 200.0, W, H, WORK, PEEK_STRIP_PX), (1906.0, 200.0, W, H));
+        assert_eq!(peek_geometry(DockEdge::Top, 700.0, 0.0, W, H, WORK, PEEK_STRIP_PX), (700.0, 0.0, W, 14.0));
+        assert_eq!(peek_geometry(DockEdge::Bottom, 700.0, 432.0, W, H, WORK, PEEK_STRIP_PX), (700.0, 1018.0, W, 14.0));
+    }
 }
 
 #[cfg(test)]
