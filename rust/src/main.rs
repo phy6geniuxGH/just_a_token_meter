@@ -5,7 +5,7 @@ mod collectors;
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use collectors::{
     collect_all, format_relative_time, format_reset_time_and_eta, format_tokens,
-    sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
+    should_auto_sync_cli, sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
 };
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.14.2";
+const APP_VERSION: &str = "0.1.14.3";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -427,7 +427,7 @@ struct TokenMeterApp {
     live_cli_sync: bool,
     live_cli_quotas: LiveQuotaMap,
     cli_sync_rx: Option<Receiver<LiveQuotaMap>>,
-    last_cli_sync: Instant,
+    last_cli_sync_ts: i64,
     update_rx: Option<Receiver<Option<(String, String)>>>,
     available_update: Option<(String, String)>,
     update_status: String,
@@ -471,7 +471,7 @@ impl TokenMeterApp {
             live_cli_sync: false,
             live_cli_quotas: HashMap::new(),
             cli_sync_rx: None,
-            last_cli_sync: Instant::now() - Duration::from_secs(600),
+            last_cli_sync_ts: 0,
             update_rx: None,
             available_update: None,
             update_status: String::new(),
@@ -503,7 +503,7 @@ impl TokenMeterApp {
         }
         let (tx, rx) = mpsc::channel();
         self.cli_sync_rx = Some(rx);
-        self.last_cli_sync = Instant::now();
+        self.last_cli_sync_ts = Local::now().timestamp();
         thread::spawn(move || {
             let synced = sync_live_cli_quotas();
             let _ = tx.send(synced);
@@ -1290,8 +1290,11 @@ impl eframe::App for TokenMeterApp {
                 self.trigger_refresh();
             }
         }
-        if self.live_cli_sync && self.last_cli_sync.elapsed() >= Duration::from_secs(300) {
-            self.trigger_cli_sync();
+        if self.live_cli_sync && self.cli_sync_rx.is_none() {
+            let gem_last = self.summaries.iter().filter(|s| s.agent == "gemini").filter_map(|s| s.last_activity).max();
+            if should_auto_sync_cli(Local::now().timestamp(), self.last_cli_sync_ts, gem_last) {
+                self.trigger_cli_sync();
+            }
         }
         if let Some(rx) = &self.rx {
             if let Ok(data) = rx.try_recv() {
@@ -1541,7 +1544,7 @@ impl eframe::App for TokenMeterApp {
                             ui.separator();
                             ui.horizontal(|ui| {
                                 if ui
-                                    .checkbox(&mut self.live_cli_sync, "Auto CLI Sync (5m)")
+                                    .checkbox(&mut self.live_cli_sync, "Auto CLI Sync (5-15m)")
                                     .changed()
                                     && self.live_cli_sync
                                 {
