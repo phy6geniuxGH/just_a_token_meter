@@ -1,0 +1,30 @@
+{
+  "sessionId": "abc",
+  "messages": [
+    {
+      "id": "g1",
+      "type": "gemini",
+      "timestamp": "2027-01-15T07:43:20Z",
+      "model": "gemini-2.5-pro",
+      "tokens": {
+        "input": 1000,
+        "output": 200,
+        "cached": 800,
+        "thoughts": 50,
+        "tool": 0
+      }
+    },
+    {
+      "id": "g2",
+      "type": "gemini",
+      "timestamp": "2027-01-15T07:51:40Z",
+      "model": "gemini-2.5-pro",
+      "tokens": {
+        "input": 300,
+        "output": 100,
+        "cached": 0,
+        "total": 400
+      }
+    }
+  ]
+}

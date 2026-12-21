@@ -1,0 +1,1 @@
+{"timestamp": "2027-01-13T08:00:00Z", "requestId": "req_1", "message": {"id": "msg_1", "model": "claude-opus-4", "usage": {"input_tokens": 0, "cache_read_input_tokens": 100000000, "output_tokens": 0}}}

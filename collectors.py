@@ -20,7 +20,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 
 TIMEFRAMES = ("5h", "today", "7d", "30d", "all")
@@ -246,6 +246,22 @@ def _parse_iso_timestamp(value: Any) -> float | None:
         return dt.timestamp()
     except ValueError:
         return None
+
+
+def _to_int(value: Any) -> int:
+    """Lenient int(): numbers and numeric strings convert, anything else is 0 (never raises)."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == value and abs(value) != float("inf") else 0
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except ValueError:
+            return 0
+    return 0
 
 
 def _timeframe_cutoff(timeframe: str, now_local: datetime | None = None) -> float | None:
@@ -524,8 +540,11 @@ class UsageCollector:
         home: pathlib.Path | None = None,
         custom_limits: dict[str, dict[str, int]] | None = None,
         state_path: pathlib.Path | None = None,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.home = home or pathlib.Path.home()
+        # Clock for all collector math; tests and shared fixtures inject a fixed time.
+        self._now: Callable[[], float] = now_fn or time.time
         self.custom_limits = custom_limits or {}
         # Last good capacity calibration per "agent:window" -> {"cap": tokens, "ts": reading time}.
         # Persisted to `state_path` when given (the app passes quota_state.json); memory-only otherwise.
@@ -536,6 +555,7 @@ class UsageCollector:
         self._orca_cache = _FileCache()
         self._codex_cache = _FileCache()
         self._gemini_cache = _FileCache()
+        self._generic_cache = _FileCache()
         # Opt-in live CLI sync results: agent -> {"5h": (ts, used_pct, resets_at), "7d": ...}
         self._live_cli_quotas: dict[str, dict[str, tuple[float, float, float | None]]] = {}
 
@@ -573,16 +593,20 @@ class UsageCollector:
         out: dict[str, dict[str, tuple[float, float, float | None]]] = {}
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-            series = data.get("series") if isinstance(data, dict) else None
-            if isinstance(series, dict):
-                for key, entry in series.items():
+        except (OSError, ValueError):
+            data = None
+        series = data.get("series") if isinstance(data, dict) else None
+        if isinstance(series, dict):
+            for key, entry in series.items():
+                # One malformed series is skipped on its own; it must not wipe the others.
+                try:
                     if not isinstance(entry, dict):
                         continue
                     pts = entry.get("points")
                     if not isinstance(pts, list) or not pts:
                         continue
                     last = pts[-1]
-                    if not isinstance(last, list) or len(last) < 2:
+                    if not isinstance(last, list) or len(last) < 2 or last[1] is None:
                         continue
                     parts = str(key).split("|")
                     if len(parts) < 4:
@@ -605,11 +629,11 @@ class UsageCollector:
                     rec_ts = _parse_iso_timestamp(last[0]) or 0.0
                     used_pct = max(0.0, min(100.0, float(last[1])))
                     resets_at = _parse_iso_timestamp(last[2]) if len(last) >= 3 and last[2] else None
-                    prev = out.get(agent, {}).get(win)
-                    if prev is None or rec_ts >= prev[0]:
-                        out.setdefault(agent, {})[win] = (rec_ts, used_pct, resets_at)
-        except Exception:
-            out = {}
+                except (TypeError, ValueError):
+                    continue
+                prev = out.get(agent, {}).get(win)
+                if prev is None or rec_ts >= prev[0]:
+                    out.setdefault(agent, {})[win] = (rec_ts, used_pct, resets_at)
         self._orca_cache.put(path, out)
         return out
 
@@ -689,9 +713,10 @@ class UsageCollector:
             if not candidates:
                 continue
             rec_ts, used_pct, resets_at = max(candidates, key=lambda t: t[0])
+            # Shared rule (Python & Rust): a live reading replaces the base reading only when newer.
+            # existing_ts is 0 when the summary has no server-based value yet.
             existing_ts = existing_5h_ts if win == "5h" else existing_7d_ts
-            has_value = (summary.limit_5h_pct if win == "5h" else summary.limit_7d_pct) is not None
-            if has_value and rec_ts <= existing_ts:
+            if existing_ts > 0.0 and rec_ts <= existing_ts:
                 continue
             win_secs = 5 * 3600 if win == "5h" else 7 * 86400
             cap = self._calibrated_cap(
@@ -864,7 +889,8 @@ class UsageCollector:
     # ------------------------------------------------------------------
     # Claude Code (~/.claude/projects/**/*.jsonl)
     # ------------------------------------------------------------------
-    def _parse_claude_file(self, path: pathlib.Path) -> list[TokenEvent]:
+    def _parse_claude_file(self, path: pathlib.Path) -> dict[str, TokenEvent]:
+        """Parses one Claude Code session log into {dedup_key: event} (largest usage per message)."""
         hit, cached = self._claude_cache.get(path)
         if hit:
             return cached
@@ -890,21 +916,24 @@ class UsageCollector:
                     if ts is None:
                         ts = path.stat().st_mtime
 
-                    inp = int(usage.get("input_tokens") or 0)
-                    cache_create = int(usage.get("cache_creation_input_tokens") or 0)
-                    cache_read = int(usage.get("cache_read_input_tokens") or 0)
-                    out = int(usage.get("output_tokens") or 0)
+                    inp = _to_int(usage.get("input_tokens"))
+                    cache_create = _to_int(usage.get("cache_creation_input_tokens"))
+                    cache_read = _to_int(usage.get("cache_read_input_tokens"))
+                    out = _to_int(usage.get("output_tokens"))
                     cache_total = cache_create + cache_read
                     total = inp + cache_total + out
                     if total <= 0:
                         continue
 
                     model = str(msg.get("model") or "")
-                    dedup_key = (
-                        str(msg.get("id") or "")
-                        or str(obj.get("requestId") or "")
-                        or f"{path.name}:{idx}"
-                    )
+                    # Message id (+ request id) is global: resumed / forked sessions copy earlier
+                    # messages into new files, so collect_claude dedups across files with it.
+                    msg_id = str(msg.get("id") or "")
+                    req_id = str(obj.get("requestId") or "")
+                    if msg_id or req_id:
+                        dedup_key = f"{msg_id}:{req_id}"
+                    else:
+                        dedup_key = f"{path}:{idx}"
 
                     prev = by_msg.get(dedup_key)
                     if prev is None or total >= prev.total_tokens:
@@ -919,9 +948,8 @@ class UsageCollector:
         except OSError:
             pass
 
-        events = list(by_msg.values())
-        self._claude_cache.put(path, events)
-        return events
+        self._claude_cache.put(path, by_msg)
+        return by_msg
 
     def collect_claude(
         self, cutoff: float | None, cutoff_5h: float, cutoff_7d: float, cutoff_hist: float
@@ -942,16 +970,24 @@ class UsageCollector:
         valid_keys: set[str] = set()
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
-        now_ts = time.time()
+        now_ts = self._now()
         cached_util = self._read_claude_cached_utilization()
         fetched_ts = float(cached_util.get("fetched_ts") or 0.0) if cached_util else 0.0
         fetched_exact = bool(cached_util.get("fetched_exact", True)) if cached_util else False
-        all_events: list[TokenEvent] = []
-
+        # Dedup across files: keep the largest usage per message key, remember its file.
+        merged: dict[str, tuple[TokenEvent, str]] = {}
         for path in root.rglob("*.jsonl"):
             valid_keys.add(str(path))
-            events = self._parse_claude_file(path)
-            all_events.extend(events)
+            for key, ev in self._parse_claude_file(path).items():
+                prev = merged.get(key)
+                if prev is None or ev.total_tokens > prev[0].total_tokens:
+                    merged[key] = (ev, str(path))
+        all_events: list[TokenEvent] = [ev for ev, _ in merged.values()]
+        by_file: dict[str, list[TokenEvent]] = {}
+        for ev, fpath in merged.values():
+            by_file.setdefault(fpath, []).append(ev)
+
+        for events in by_file.values():
             file_matched = False
             for ev in events:
                 if ev.timestamp >= cutoff_hist:
@@ -1120,10 +1156,10 @@ class UsageCollector:
                     if not isinstance(tot, dict):
                         continue
 
-                    cur_in = int(tot.get("input_tokens") or 0)
-                    cur_cache = int(tot.get("cached_input_tokens") or 0)
-                    cur_out = int(tot.get("output_tokens") or 0)
-                    cur_total = int(tot.get("total_tokens") or (cur_in + cur_out))
+                    cur_in = _to_int(tot.get("input_tokens"))
+                    cur_cache = _to_int(tot.get("cached_input_tokens"))
+                    cur_out = _to_int(tot.get("output_tokens"))
+                    cur_total = _to_int(tot.get("total_tokens")) or (cur_in + cur_out)
 
                     cur_tuple = (cur_in, cur_cache, cur_out, cur_total)
                     if cur_tuple == prev_totals:
@@ -1251,9 +1287,11 @@ class UsageCollector:
                     if tid and str(tid).lower() in seen_thread_ids:
                         continue
                     ts = _parse_iso_timestamp(updated_at) or 0.0
-                    tok = int(tokens_used or 0)
+                    tok = _to_int(tokens_used)
                     if tok <= 0:
                         continue
+                    # Part of the projection too (its whole total is dated at its last update).
+                    all_events.append((ts, tok))
                     if ts >= cutoff_5h:
                         summary.window_5h_tokens += tok
                     if ts >= cutoff_7d:
@@ -1267,6 +1305,8 @@ class UsageCollector:
                     if cutoff is not None and ts < cutoff:
                         continue
                     summary.total_tokens += tok
+                    # Split unknown for SQLite-only threads: counted as input so the parts add up.
+                    summary.input_tokens += tok
                     active_sessions += 1
                     m_str = str(model or "")
                     self._add_model_tokens(summary.model_usage, "codex", m_str, tok)
@@ -1279,7 +1319,7 @@ class UsageCollector:
         if raw_model_totals:
             summary.top_model = max(raw_model_totals.items(), key=lambda kv: kv[1])[0]
 
-        now_ts = time.time()
+        now_ts = self._now()
         rl_ts = latest_rl[0] if latest_rl is not None else 0.0
         base_5h_ts = 0.0
         base_7d_ts = 0.0
@@ -1370,12 +1410,13 @@ class UsageCollector:
             tokens = m.get("tokens")
             if not isinstance(tokens, dict):
                 return
-            inp = int(tokens.get("input") or 0)
-            out = int(tokens.get("output") or 0)
-            cached_tok = int(tokens.get("cached") or 0)
-            thoughts = int(tokens.get("thoughts") or 0)
-            tool_tok = int(tokens.get("tool") or 0)
-            total = int(tokens.get("total") or (inp + out + cached_tok + thoughts + tool_tok))
+            inp = _to_int(tokens.get("input"))
+            out = _to_int(tokens.get("output"))
+            cached_tok = _to_int(tokens.get("cached"))
+            thoughts = _to_int(tokens.get("thoughts"))
+            tool_tok = _to_int(tokens.get("tool"))
+            # Gemini's cached tokens are a subset of input, so they are not added again.
+            total = _to_int(tokens.get("total")) or (inp + out + thoughts + tool_tok)
             if total <= 0:
                 return
             ts = _parse_iso_timestamp(m.get("timestamp")) or path.stat().st_mtime
@@ -1442,9 +1483,9 @@ class UsageCollector:
                         continue
                     if "input_tokens" not in obj and "output_tokens" not in obj:
                         continue
-                    inp = int(obj.get("input_tokens") or 0)
-                    cache_read = int(obj.get("cache_read_tokens") or 0)
-                    out = int(obj.get("output_tokens") or 0)
+                    inp = _to_int(obj.get("input_tokens"))
+                    cache_read = _to_int(obj.get("cache_read_tokens"))
+                    out = _to_int(obj.get("output_tokens"))
                     total = inp + cache_read + out
                     if total <= 0:
                         continue
@@ -1486,7 +1527,7 @@ class UsageCollector:
         valid_keys: set[str] = set()
         raw_model_totals: dict[str, int] = {}
         active_sessions = 0
-        now_ts = time.time()
+        now_ts = self._now()
         all_events: list[TokenEvent] = []
 
         def _ingest_events(events: list[TokenEvent]) -> bool:
@@ -1549,6 +1590,117 @@ class UsageCollector:
         self._apply_custom_limits(summary)
         return summary
 
+    _AIDER_SESSION_RE = re.compile(r"^#\s*aider chat started at\s+(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
+    _AIDER_TOKENS_RE = re.compile(r"Tokens:\s*(.+?)\.\s*(?:Cost:|$)", re.IGNORECASE)
+    _AIDER_PART_RE = re.compile(r"([\d.]+)\s*([kKmM]?)\s+(sent|received|cache write|cache hit)", re.IGNORECASE)
+
+    @staticmethod
+    def _aider_number(num: str, suffix: str) -> int:
+        try:
+            val = float(num)
+        except ValueError:
+            return 0
+        scale = {"k": 1_000, "m": 1_000_000}.get(suffix.lower(), 1)
+        return int(round(val * scale))
+
+    def _parse_aider_history(self, path: pathlib.Path) -> list[TokenEvent]:
+        """Parses Aider's `.aider.chat.history.md`.
+
+        Aider logs a usage line after each reply, e.g.
+        `> Tokens: 4.4k sent, 2.1k cache write, 3.3k cache hit, 154 received. Cost: ...`.
+        Lines carry no time, so each event is dated at its `# aider chat started at` header
+        (local time), or at the file's modified time before the first header.
+        """
+        events: list[TokenEvent] = []
+        try:
+            mtime = path.stat().st_mtime
+            session_ts = mtime
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m = self._AIDER_SESSION_RE.match(line.strip())
+                    if m:
+                        try:
+                            dt = datetime.fromisoformat(m.group(1).replace(" ", "T")).astimezone()
+                            session_ts = dt.timestamp()
+                        except ValueError:
+                            session_ts = mtime
+                        continue
+                    if "Tokens:" not in line:
+                        continue
+                    tm = self._AIDER_TOKENS_RE.search(line)
+                    if not tm:
+                        continue
+                    sent = received = cache_tok = 0
+                    for num, suffix, kind in self._AIDER_PART_RE.findall(tm.group(1)):
+                        n = self._aider_number(num, suffix)
+                        kind = kind.lower()
+                        if kind == "sent":
+                            sent += n
+                        elif kind == "received":
+                            received += n
+                        else:
+                            cache_tok += n
+                    total = sent + received
+                    if total <= 0:
+                        continue
+                    events.append(
+                        TokenEvent(
+                            timestamp=session_ts,
+                            input_tokens=sent,
+                            output_tokens=received,
+                            cache_tokens=cache_tok,
+                            total_tokens=total,
+                        )
+                    )
+        except OSError:
+            return []
+        return events
+
+    def _parse_generic_file(self, path: pathlib.Path) -> list[TokenEvent]:
+        """Best-effort JSON / JSONL usage records, or Aider markdown history. Cached by mtime + size."""
+        hit, cached = self._generic_cache.get(path)
+        if hit:
+            return cached
+        if path.suffix == ".md":
+            events = self._parse_aider_history(path)
+            self._generic_cache.put(path, events)
+            return events
+        events = []
+        try:
+            mtime = path.stat().st_mtime
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return []
+        lower = text.lower()
+        if "token" in lower or "usage" in lower:
+            for line in text.splitlines():
+                if "token" not in line.lower():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
+                inp = _to_int(usage.get("input_tokens")) or _to_int(usage.get("prompt_tokens"))
+                out = _to_int(usage.get("output_tokens")) or _to_int(usage.get("completion_tokens"))
+                tot = _to_int(usage.get("total_tokens")) or (inp + out)
+                if tot <= 0:
+                    continue
+                ts = _parse_iso_timestamp(obj.get("timestamp") or obj.get("created_at")) or mtime
+                events.append(
+                    TokenEvent(
+                        timestamp=ts,
+                        input_tokens=inp,
+                        output_tokens=out,
+                        total_tokens=tot,
+                        model=str(obj.get("model") or "Default"),
+                    )
+                )
+        self._generic_cache.put(path, events)
+        return events
+
     def _collect_generic_json_provider(
         self,
         agent: str,
@@ -1558,6 +1710,7 @@ class UsageCollector:
         cutoff: float | None,
         cutoff_5h: float,
         cutoff_7d: float,
+        cutoff_hist: float | None = None,
     ) -> AgentSummary:
         """Generic best-effort collector for additional CLI providers (OpenCode, Copilot, Cursor, Aider)."""
         summary = AgentSummary(
@@ -1569,59 +1722,51 @@ class UsageCollector:
             model_usage={},
             source_note=str(roots[0]) if roots else "",
         )
-        oldest_5h: float | None = None
-        oldest_7d: float | None = None
+        files: list[pathlib.Path] = []
         for root in roots:
             if not root.exists():
                 continue
-            files = [root] if root.is_file() else list(root.rglob("*.jsonl")) + list(root.rglob("*.json"))
-            for path in files[:200]:
-                if not path.is_file():
+            if root.is_file():
+                files.append(root)
+            else:
+                files.extend(p for p in root.rglob("*.json*") if p.suffix in (".json", ".jsonl"))
+
+        def _mtime(p: pathlib.Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        # Newest 200 files (previously the first 200 in directory order, which could skip recent ones).
+        files.sort(key=_mtime, reverse=True)
+        oldest_5h: float | None = None
+        oldest_7d: float | None = None
+        for path in files[:200]:
+            if not path.is_file():
+                continue
+            for ev in self._parse_generic_file(path):
+                ts, tot = ev.timestamp, ev.total_tokens
+                if ts >= cutoff_5h:
+                    summary.window_5h_tokens += tot
+                    if oldest_5h is None or ts < oldest_5h:
+                        oldest_5h = ts
+                if ts >= cutoff_7d:
+                    summary.window_7d_tokens += tot
+                    if oldest_7d is None or ts < oldest_7d:
+                        oldest_7d = ts
+                if cutoff_hist is not None and ts >= cutoff_hist:
+                    dk = _day_key(ts)
+                    summary.daily_tokens[dk] = summary.daily_tokens.get(dk, 0) + tot
+                if summary.last_activity is None or ts > summary.last_activity:
+                    summary.last_activity = ts
+                if cutoff is not None and ts < cutoff:
                     continue
-                try:
-                    mtime = path.stat().st_mtime
-                except OSError:
-                    continue
-                if path.suffix in (".jsonl", ".json"):
-                    try:
-                        text = path.read_text(encoding="utf-8", errors="ignore")
-                    except OSError:
-                        continue
-                    if "token" not in text.lower() and "usage" not in text.lower():
-                        continue
-                    for line in text.splitlines():
-                        if "token" not in line.lower():
-                            continue
-                        try:
-                            obj = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(obj, dict):
-                            continue
-                        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else obj
-                        inp = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-                        out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-                        tot = int(usage.get("total_tokens") or (inp + out))
-                        if tot <= 0:
-                            continue
-                        ts = _parse_iso_timestamp(obj.get("timestamp") or obj.get("created_at")) or mtime
-                        if ts >= cutoff_5h:
-                            summary.window_5h_tokens += tot
-                            if oldest_5h is None or ts < oldest_5h:
-                                oldest_5h = ts
-                        if ts >= cutoff_7d:
-                            summary.window_7d_tokens += tot
-                            if oldest_7d is None or ts < oldest_7d:
-                                oldest_7d = ts
-                        if summary.last_activity is None or ts > summary.last_activity:
-                            summary.last_activity = ts
-                        if cutoff is not None and ts < cutoff:
-                            continue
-                        summary.input_tokens += inp
-                        summary.output_tokens += out
-                        summary.total_tokens += tot
-                        model_name = str(obj.get("model") or "Default")
-                        summary.model_usage[model_name] = summary.model_usage.get(model_name, 0) + tot
+                summary.input_tokens += ev.input_tokens
+                summary.output_tokens += ev.output_tokens
+                summary.cache_tokens += ev.cache_tokens
+                summary.total_tokens += tot
+                model_name = ev.model or "Default"
+                summary.model_usage[model_name] = summary.model_usage.get(model_name, 0) + tot
         if oldest_5h is not None:
             summary.limit_5h_resets_at = oldest_5h + 5 * 3600
         if oldest_7d is not None:
@@ -1629,8 +1774,16 @@ class UsageCollector:
         self._apply_custom_limits(summary)
         return summary
 
+    # Additional best-effort providers: agent -> (display name, accent, roots relative to home)
+    _GENERIC_PROVIDERS: dict[str, tuple[str, str, tuple[tuple[str, ...], ...]]] = {
+        "opencode": ("OpenCode", "#8B5CF6", ((".local", "share", "opencode"), (".opencode",))),
+        "copilot": ("GitHub Copilot", "#6E40C9", ((".copilot",), (".config", "github-copilot"))),
+        "cursor": ("Cursor", "#06B6D4", ((".cursor", "chats"), (".cursor", "projects"))),
+        "aider": ("Aider", "#22C55E", ((".aider.chat.history.md",), (".aider",))),
+    }
+
     def collect_all(self, timeframe: str = "5h") -> list[AgentSummary]:
-        now_local = datetime.now().astimezone()
+        now_local = datetime.fromtimestamp(self._now()).astimezone()
         cutoff = _timeframe_cutoff(timeframe, now_local)
         cutoff_5h = (now_local - timedelta(hours=5)).timestamp()
         cutoff_7d = (now_local - timedelta(days=7)).timestamp()
@@ -1639,60 +1792,24 @@ class UsageCollector:
         detected = detect_installed_providers(self.home)
         results: list[AgentSummary] = []
         for provider in detected:
-            if provider == "claude":
-                results.append(self.collect_claude(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
-            elif provider == "codex":
-                results.append(self.collect_codex(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
-            elif provider == "gemini":
-                results.append(self.collect_gemini(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
-            elif provider == "opencode":
-                s = self._collect_generic_json_provider(
-                    "opencode",
-                    "OpenCode",
-                    "#8B5CF6",
-                    [self.home / ".local" / "share" / "opencode", self.home / ".opencode"],
-                    cutoff,
-                    cutoff_5h,
-                    cutoff_7d,
-                )
-                if s.window_7d_tokens > 0 or s.total_tokens > 0:
-                    results.append(s)
-            elif provider == "copilot":
-                s = self._collect_generic_json_provider(
-                    "copilot",
-                    "GitHub Copilot",
-                    "#6E40C9",
-                    [self.home / ".copilot", self.home / ".config" / "github-copilot"],
-                    cutoff,
-                    cutoff_5h,
-                    cutoff_7d,
-                )
-                if s.window_7d_tokens > 0 or s.total_tokens > 0:
-                    results.append(s)
-            elif provider == "cursor":
-                s = self._collect_generic_json_provider(
-                    "cursor",
-                    "Cursor",
-                    "#06B6D4",
-                    [self.home / ".cursor" / "chats", self.home / ".cursor" / "projects"],
-                    cutoff,
-                    cutoff_5h,
-                    cutoff_7d,
-                )
-                if s.window_7d_tokens > 0 or s.total_tokens > 0:
-                    results.append(s)
-            elif provider == "aider":
-                s = self._collect_generic_json_provider(
-                    "aider",
-                    "Aider",
-                    "#22C55E",
-                    [self.home / ".aider", self.home / ".aider.chat.history.md"],
-                    cutoff,
-                    cutoff_5h,
-                    cutoff_7d,
-                )
-                if s.window_7d_tokens > 0 or s.total_tokens > 0:
-                    results.append(s)
+            # Each provider is isolated: one unreadable or malformed source must not hide the others.
+            try:
+                if provider == "claude":
+                    results.append(self.collect_claude(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+                elif provider == "codex":
+                    results.append(self.collect_codex(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+                elif provider == "gemini":
+                    results.append(self.collect_gemini(cutoff, cutoff_5h, cutoff_7d, cutoff_hist))
+                elif provider in self._GENERIC_PROVIDERS:
+                    name, color, rels = self._GENERIC_PROVIDERS[provider]
+                    roots = [self.home.joinpath(*rel) for rel in rels]
+                    s = self._collect_generic_json_provider(
+                        provider, name, color, roots, cutoff, cutoff_5h, cutoff_7d, cutoff_hist
+                    )
+                    if s.window_7d_tokens > 0 or s.total_tokens > 0:
+                        results.append(s)
+            except Exception:  # noqa: BLE001 - isolation boundary per provider
+                continue
         return results
 
     def build_sync_diagnostics(self) -> str:

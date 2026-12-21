@@ -5,8 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::any::Any;
+use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +43,10 @@ impl Timeframe {
         match self {
             Timeframe::FiveH => Some(now_secs - 5 * 3600),
             Timeframe::Today => {
-                let local_now = Local::now();
+                let local_now = Local
+                    .timestamp_opt(now_secs, 0)
+                    .single()
+                    .unwrap_or_else(Local::now);
                 let start = local_now
                     .date_naive()
                     .and_hms_opt(0, 0, 0)
@@ -172,7 +177,19 @@ fn parse_ts(v: Option<&Value>) -> Option<i64> {
         return Some(if n > 1_000_000_000_000 { n / 1000 } else { n });
     }
     let s = val.as_str()?.trim();
-    DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.timestamp())
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp());
+    }
+    // Like Python `datetime.fromisoformat`: a timestamp without an offset is taken as UTC.
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt.and_utc().timestamp());
+        }
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%:z") {
+        return Some(dt.timestamp());
+    }
+    None
 }
 
 fn file_mtime(path: &Path) -> i64 {
@@ -516,7 +533,26 @@ pub fn project_quota_reading(
 
 /// Last good capacity calibration per "agent:window" -> (cap tokens, reading time).
 /// Persisted to `<config dir>/token_meter/quota_state.json` (memory-only in tests).
+#[cfg(not(test))]
 static CAP_STORE: Mutex<Option<HashMap<String, (f64, i64)>>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    // Tests run on parallel threads; each test gets its own memory-only store.
+    static TEST_CAP_STORE: std::cell::RefCell<HashMap<String, (f64, i64)>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn with_cap_store<R>(f: impl FnOnce(&mut HashMap<String, (f64, i64)>) -> R) -> R {
+    #[cfg(test)]
+    {
+        TEST_CAP_STORE.with(|cell| f(&mut cell.borrow_mut()))
+    }
+    #[cfg(not(test))]
+    {
+        let mut guard = CAP_STORE.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(load_cap_store))
+    }
+}
 
 fn cap_store_path() -> Option<PathBuf> {
     if cfg!(test) {
@@ -525,6 +561,7 @@ fn cap_store_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("token_meter").join("quota_state.json"))
 }
 
+#[cfg(not(test))]
 fn load_cap_store() -> HashMap<String, (f64, i64)> {
     let mut out = HashMap::new();
     let Some(path) = cap_store_path() else {
@@ -582,8 +619,21 @@ fn calibrated_cap(
     default_cap: f64,
 ) -> f64 {
     let key = format!("{}:{}", agent, win);
-    let mut guard = CAP_STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let store = guard.get_or_insert_with(load_cap_store);
+    with_cap_store(|store| calibrated_cap_in(store, key, events, window_secs, now_ts, rec_ts, used_pct, resets_at, default_cap))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrated_cap_in(
+    store: &mut HashMap<String, (f64, i64)>,
+    key: String,
+    events: &[(i64, u64)],
+    window_secs: i64,
+    now_ts: i64,
+    rec_ts: i64,
+    used_pct: Option<f64>,
+    resets_at: Option<i64>,
+    default_cap: f64,
+) -> f64 {
     let prev_cap = store
         .get(&key)
         .filter(|(_, ts)| now_ts - *ts < CALIB_MAX_AGE_SECS)
@@ -644,9 +694,116 @@ fn read_claude_cached_utilization(home: &Path) -> Option<ClaudeCachedUtil> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// Parsed-file cache (mirror of Python `_FileCache`): results are reused while a file's modified
+// time and size are unchanged, so each refresh only re-parses files that grew.
+// ---------------------------------------------------------------------------------------------
+type CacheEntry = (u128, u64, Arc<dyn Any + Send + Sync>);
+static PARSE_CACHE: Mutex<Option<HashMap<(&'static str, PathBuf), CacheEntry>>> = Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let md = fs::metadata(path).ok()?;
+    let mt = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mt, md.len()))
+}
+
+fn cached_parse<T, F>(kind: &'static str, path: &Path, parse: F) -> T
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce() -> T,
+{
+    let stamp = file_stamp(path);
+    let key = (kind, path.to_path_buf());
+    if let Some((mt, len)) = stamp {
+        let guard = PARSE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cmt, clen, val)) = guard.as_ref().and_then(|m| m.get(&key)) {
+            if *cmt == mt && *clen == len {
+                if let Some(v) = val.downcast_ref::<T>() {
+                    return v.clone();
+                }
+            }
+        }
+    }
+    let value = parse();
+    if let Some((mt, len)) = stamp {
+        let mut guard = PARSE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(key, (mt, len, Arc::new(value.clone())));
+    }
+    value
+}
+
+/// Lenient integer read (mirror of Python `_to_int`): numbers and numeric strings, else 0.
+fn val_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// One usage event: (timestamp, total tokens, model).
+type Ev = (i64, u64, String);
+
+/// Claude session log -> {dedup key: event}. The key is the message id + request id, which is
+/// global: resumed / forked sessions copy earlier messages into new files.
+fn parse_claude_file(path: &Path) -> HashMap<String, Ev> {
+    cached_parse("claude", path, || {
+        let mut by_msg: HashMap<String, Ev> = HashMap::new();
+        let Ok(file) = fs::File::open(path) else {
+            return by_msg;
+        };
+        let mtime = file_mtime(path);
+        for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+            if !line.contains("\"usage\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let Some(msg) = v.get("message") else {
+                continue;
+            };
+            let Some(usage) = msg.get("usage").filter(|u| u.is_object()) else {
+                continue;
+            };
+            let tot = val_u64(usage.get("input_tokens"))
+                + val_u64(usage.get("cache_creation_input_tokens"))
+                + val_u64(usage.get("cache_read_input_tokens"))
+                + val_u64(usage.get("output_tokens"));
+            if tot == 0 {
+                continue;
+            }
+            let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
+            let model = msg.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+            let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+            let req_id = v.get("requestId").and_then(Value::as_str).unwrap_or("");
+            let key = if !msg_id.is_empty() || !req_id.is_empty() {
+                format!("{}:{}", msg_id, req_id)
+            } else {
+                format!("{}:{}", path.display(), idx)
+            };
+            if by_msg.get(&key).map_or(true, |e| tot >= e.1) {
+                by_msg.insert(key, (ts, tot, model));
+            }
+        }
+        by_msg
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_claude(
     home: &Path,
+    now_ts: i64,
     cutoff: Option<i64>,
     _cutoff_5h: i64,
     _cutoff_7d: i64,
@@ -659,13 +816,13 @@ fn collect_claude(
     let mut last_act: Option<i64> = None;
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
-    let mut all_events: Vec<(i64, u64)> = Vec::new();
 
-    let now_ts = Utc::now().timestamp();
     let cached_util = read_claude_cached_utilization(home);
     let fetched_ts = cached_util.as_ref().map(|c| c.fetched_ts).unwrap_or(0);
     let fetched_exact = cached_util.as_ref().map(|c| c.fetched_exact).unwrap_or(false);
 
+    // Dedup across files: keep the largest usage per message key.
+    let mut merged: HashMap<String, Ev> = HashMap::new();
     let root = home.join(".claude").join("projects");
     if root.exists() {
         for entry in WalkDir::new(&root).into_iter().flatten() {
@@ -673,74 +830,41 @@ fn collect_claude(
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Ok(file) = fs::File::open(path) else {
-                continue;
-            };
-            let mtime = file_mtime(path);
-            let mut by_msg: HashMap<String, (i64, u64, String)> = HashMap::new();
-            for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
-                if !line.contains("\"usage\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let Some(msg) = v.get("message") else {
-                    continue;
-                };
-                let Some(usage) = msg.get("usage") else {
-                    continue;
-                };
-                let inp = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cc = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cr = usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let out = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let tot = inp + cc + cr + out;
-                if tot == 0 {
-                    continue;
-                }
-                let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
-                let model = msg
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let key = msg
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .or_else(|| v.get("requestId").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("{}:{}", idx, ts));
-                let replace = by_msg.get(&key).map(|e| tot >= e.1).unwrap_or(true);
-                if replace {
-                    by_msg.insert(key, (ts, tot, model));
-                }
-            }
-            for (ts, tot, model) in by_msg.into_values() {
-                all_events.push((ts, tot));
-                if ts >= cutoff_hist {
-                    *daily.entry(day_key(ts)).or_insert(0) += tot;
-                }
-                last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
-                if cutoff.map_or(true, |c| ts >= c) {
-                    total_tokens += tot;
-                    let fam = normalize_model("claude", &model);
-                    *models.entry(fam.to_string()).or_insert(0) += tot;
+            for (key, ev) in parse_claude_file(path) {
+                if merged.get(&key).map_or(true, |e| ev.1 > e.1) {
+                    merged.insert(key, ev);
                 }
             }
         }
     }
+    let mut all_events: Vec<(i64, u64)> = Vec::with_capacity(merged.len());
+    for (ts, tot, model) in merged.into_values() {
+        all_events.push((ts, tot));
+        if ts >= cutoff_hist {
+            *daily.entry(day_key(ts)).or_insert(0) += tot;
+        }
+        last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
+        if cutoff.map_or(true, |c| ts >= c) {
+            total_tokens += tot;
+            let fam = normalize_model("claude", &model);
+            *models.entry(fam.to_string()).or_insert(0) += tot;
+        }
+    }
 
-    let (mut w5, mut resets_5h_at) = compute_fixed_window(&all_events, 5 * 3600, now_ts, true);
+    // If Orca recorded a 5h reset that passed within the last 5h, anchor the block after it.
+    let orca_c5_reset = orca
+        .get("claude")
+        .and_then(|(r5, _)| r5.as_ref())
+        .and_then(|r| r.resets_at)
+        .filter(|r| now_ts - 5 * 3600 < *r && *r <= now_ts);
+    let events_for_5h: Vec<(i64, u64)> = match orca_c5_reset {
+        Some(r) => all_events.iter().copied().filter(|(ts, _)| *ts >= r).collect(),
+        None => all_events.clone(),
+    };
+    let (mut w5, mut resets_5h_at) = compute_fixed_window(&events_for_5h, 5 * 3600, now_ts, true);
     let (mut w7, mut resets_7d_at) = compute_fixed_window(&all_events, 7 * 86400, now_ts, true);
-    let mut avail_5h_pct = pct_from_cap(w5, caps.claude_5h_m);
-    let mut avail_7d_pct = pct_from_cap(w7, caps.claude_7d_m);
+    let mut avail_5h_pct = None;
+    let mut avail_7d_pct = None;
     let mut limit_5h_is_live = false;
     let mut limit_7d_is_live = false;
 
@@ -807,11 +931,105 @@ fn collect_claude(
     apply_live_overrides(
         &mut summary, now_ts, orca, live_cli, (base_5h_ts, base_7d_ts), &all_events, caps_live, true, true,
     );
+    // Fallback (mirror of Python `_apply_custom_limits`): tokens / default cap only when no reading.
+    if summary.avail_5h_pct.is_none() {
+        summary.avail_5h_pct = pct_from_cap(summary.window_5h_tokens, caps.claude_5h_m);
+    }
+    if summary.avail_7d_pct.is_none() {
+        summary.avail_7d_pct = pct_from_cap(summary.window_7d_tokens, caps.claude_7d_m);
+    }
     summary
+}
+
+/// Codex rollout -> (events, latest rate-limit reading with its time). Token totals are
+/// cumulative; a drop (new session in the same file) re-baselines like Python.
+fn parse_codex_rollout(path: &Path) -> (Vec<Ev>, Option<(i64, Value)>) {
+    cached_parse("codex", path, || {
+        let mut events: Vec<Ev> = Vec::new();
+        let mut file_rl: Option<(i64, Value)> = None;
+        let Ok(file) = fs::File::open(path) else {
+            return (events, file_rl);
+        };
+        let mtime = file_mtime(path);
+        let mut prev_total = 0u64;
+        let mut cur_model = String::new();
+        for line in BufReader::new(file).lines().flatten() {
+            if !line.contains("\"token_count\"")
+                && !line.contains("\"turn_context\"")
+                && !line.contains("\"token_usage_record\"")
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+            let Some(payload) = v.get("payload").filter(|p| p.is_object()) else {
+                continue;
+            };
+            if top_type == "turn_context" || top_type == "token_usage_record" {
+                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                    cur_model = m.to_string();
+                    if top_type == "turn_context" {
+                        continue;
+                    }
+                }
+            }
+            let ptype = payload.get("type").and_then(Value::as_str);
+            if ptype == Some("turn_context") {
+                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                    cur_model = m.to_string();
+                    continue;
+                }
+            }
+            if ptype != Some("token_count") {
+                continue;
+            }
+            if let Some(rl) = payload.get("rate_limits") {
+                if rl.get("primary").map_or(false, |x| !x.is_null()) || rl.get("secondary").map_or(false, |x| !x.is_null()) {
+                    // Remember when the reading was taken (resets_in_seconds + projection).
+                    let exact = parse_ts(v.get("timestamp"));
+                    let mut rl = rl.clone();
+                    if let Some(obj) = rl.as_object_mut() {
+                        obj.insert("_exact".into(), Value::Bool(exact.is_some()));
+                    }
+                    file_rl = Some((exact.unwrap_or(mtime), rl));
+                }
+            }
+            let Some(tot_obj) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
+                continue;
+            };
+            let cur_tot = match val_u64(tot_obj.get("total_tokens")) {
+                0 => val_u64(tot_obj.get("input_tokens")) + val_u64(tot_obj.get("output_tokens")),
+                t => t,
+            };
+            if cur_tot <= prev_total {
+                // Equal: no new usage. Lower: counters restarted -> new baseline.
+                prev_total = cur_tot;
+                continue;
+            }
+            let delta = cur_tot - prev_total;
+            prev_total = cur_tot;
+            let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
+            events.push((ts, delta, cur_model.clone()));
+        }
+        (events, file_rl)
+    })
+}
+
+/// SQLite `updated_at` may be stored as seconds, milliseconds or ISO text.
+fn sql_ts(v: rusqlite::types::Value) -> i64 {
+    match v {
+        rusqlite::types::Value::Integer(i) => parse_ts(Some(&Value::from(i))).unwrap_or(0),
+        rusqlite::types::Value::Real(f) => parse_ts(Some(&Value::from(f))).unwrap_or(0),
+        rusqlite::types::Value::Text(s) => parse_ts(Some(&Value::from(s))).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn collect_openai(
     home: &Path,
+    now_ts: i64,
     cutoff: Option<i64>,
     cutoff_5h: i64,
     cutoff_7d: i64,
@@ -827,9 +1045,27 @@ fn collect_openai(
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-
     let mut latest_rl: Option<(i64, Value)> = None;
     let codex_dir = home.join(".codex");
+
+    let mut add_event = |ts: i64, tok: u64, model: &str, all: &mut Vec<(i64, u64)>| {
+        all.push((ts, tok));
+        if ts >= cutoff_5h {
+            w5 += tok;
+        }
+        if ts >= cutoff_7d {
+            w7 += tok;
+        }
+        if ts >= cutoff_hist {
+            *daily.entry(day_key(ts)).or_insert(0) += tok;
+        }
+        last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
+        if cutoff.map_or(true, |c| ts >= c) {
+            total_tokens += tok;
+            let fam = normalize_model("codex", model);
+            *models.entry(fam.to_string()).or_insert(0) += tok;
+        }
+    };
 
     for sub in ["sessions", "archived_sessions"] {
         let dir = codex_dir.join(sub);
@@ -846,82 +1082,9 @@ fn collect_openai(
                     seen_ids.insert(stem[stem.len() - 36..].to_lowercase());
                 }
             }
-            let Ok(file) = fs::File::open(path) else {
-                continue;
-            };
-            let mtime = file_mtime(path);
-            let mut prev_total = 0u64;
-            let mut cur_model = String::new();
-            let mut file_rl: Option<(i64, Value)> = None;
-
-            for line in BufReader::new(file).lines().flatten() {
-                if !line.contains("\"token_count\"")
-                    && !line.contains("\"turn_context\"")
-                    && !line.contains("\"token_usage_record\"")
-                {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-                let Some(payload) = v.get("payload") else {
-                    continue;
-                };
-                if (top_type == "turn_context" || top_type == "token_usage_record")
-                    && payload.get("model").is_some()
-                {
-                    if let Some(m) = payload.get("model").and_then(Value::as_str) {
-                        cur_model = m.to_string();
-                    }
-                    if top_type == "turn_context" {
-                        continue;
-                    }
-                }
-                if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-                    continue;
-                }
-                if let Some(rl) = payload.get("rate_limits") {
-                    if rl.get("primary").is_some() || rl.get("secondary").is_some() {
-                        // Remember when the reading was taken (resets_in_seconds + projection).
-                        let exact = parse_ts(v.get("timestamp"));
-                        let rl_ts = exact.unwrap_or(mtime);
-                        let mut rl = rl.clone();
-                        if let Some(obj) = rl.as_object_mut() {
-                            obj.insert("_exact".into(), Value::Bool(exact.is_some()));
-                        }
-                        file_rl = Some((rl_ts, rl));
-                    }
-                }
-                let Some(tot_obj) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
-                    continue;
-                };
-                let cur_tot = tot_obj
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if cur_tot <= prev_total {
-                    continue;
-                }
-                let delta = cur_tot - prev_total;
-                prev_total = cur_tot;
-                let ts = parse_ts(v.get("timestamp")).unwrap_or(mtime);
-                all_events.push((ts, delta));
-                if ts >= cutoff_5h {
-                    w5 += delta;
-                }
-                if ts >= cutoff_7d {
-                    w7 += delta;
-                }
-                if ts >= cutoff_hist {
-                    *daily.entry(day_key(ts)).or_insert(0) += delta;
-                }
-                last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
-                if cutoff.map_or(true, |c| ts >= c) {
-                    total_tokens += delta;
-                    let fam = normalize_model("codex", &cur_model);
-                    *models.entry(fam.to_string()).or_insert(0) += delta;
-                }
+            let (events, file_rl) = parse_codex_rollout(path);
+            for (ts, tok, model) in &events {
+                add_event(*ts, *tok, model, &mut all_events);
             }
             if let Some((rl_ts, rl)) = file_rl {
                 if latest_rl.as_ref().map_or(true, |(t, _)| rl_ts > *t) {
@@ -931,6 +1094,7 @@ fn collect_openai(
         }
     }
 
+    // Threads whose rollout file is gone, from the newest state_*.sqlite.
     if let Ok(rd) = fs::read_dir(&codex_dir) {
         let mut dbs: Vec<PathBuf> = rd
             .flatten()
@@ -945,37 +1109,23 @@ fn collect_openai(
         dbs.sort();
         if let Some(db_path) = dbs.last() {
             if let Ok(con) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-                if let Ok(mut stmt) = con.prepare(
-                    "SELECT id, updated_at, tokens_used, model FROM threads WHERE tokens_used > 0",
-                ) {
+                if let Ok(mut stmt) =
+                    con.prepare("SELECT id, updated_at, tokens_used, model FROM threads WHERE tokens_used > 0")
+                {
                     if let Ok(rows) = stmt.query_map([], |row| {
                         Ok((
                             row.get::<_, String>(0).unwrap_or_default(),
-                            row.get::<_, i64>(1).unwrap_or(0),
-                            row.get::<_, i64>(2).unwrap_or(0) as u64,
+                            sql_ts(row.get::<_, rusqlite::types::Value>(1).unwrap_or(rusqlite::types::Value::Null)),
+                            row.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
                             row.get::<_, Option<String>>(3).unwrap_or(None).unwrap_or_default(),
                         ))
                     }) {
-                        for row in rows.flatten() {
-                            let (id, ts, tok, model) = row;
+                        for (id, ts, tok, model) in rows.flatten() {
                             if seen_ids.contains(&id.to_lowercase()) || tok == 0 {
                                 continue;
                             }
-                            if ts >= cutoff_5h {
-                                w5 += tok;
-                            }
-                            if ts >= cutoff_7d {
-                                w7 += tok;
-                            }
-                            if ts >= cutoff_hist {
-                                *daily.entry(day_key(ts)).or_insert(0) += tok;
-                            }
-                            last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
-                            if cutoff.map_or(true, |c| ts >= c) {
-                                total_tokens += tok;
-                                let fam = normalize_model("codex", &model);
-                                *models.entry(fam.to_string()).or_insert(0) += tok;
-                            }
+                            // Part of the projection too (its whole total is dated at its last update).
+                            add_event(ts, tok, &model, &mut all_events);
                         }
                     }
                 }
@@ -983,7 +1133,6 @@ fn collect_openai(
         }
     }
 
-    let now_ts = Utc::now().timestamp();
     let rl_ts = latest_rl.as_ref().map(|(t, _)| *t).unwrap_or(0);
     let mut avail_5h = None;
     let mut avail_7d = None;
@@ -1075,9 +1224,109 @@ fn collect_openai(
     summary
 }
 
+/// Gemini CLI chat session (`~/.gemini/tmp/*/chats/session-*.{json,jsonl}`) -> events.
+/// Cached tokens are a subset of input, so the fallback total does not add them again.
+fn parse_gemini_chat_file(path: &Path) -> Vec<Ev> {
+    cached_parse("gemini_chat", path, || {
+        let mtime = file_mtime(path);
+        let mut by_msg: HashMap<String, Ev> = HashMap::new();
+        let mut ingest = |m: &Value, fallback_key: String| {
+            let Some(tokens) = m.get("tokens").filter(|t| t.is_object()) else {
+                return;
+            };
+            let total = match val_u64(tokens.get("total")) {
+                0 => {
+                    val_u64(tokens.get("input"))
+                        + val_u64(tokens.get("output"))
+                        + val_u64(tokens.get("thoughts"))
+                        + val_u64(tokens.get("tool"))
+                }
+                t => t,
+            };
+            if total == 0 {
+                return;
+            }
+            let ts = parse_ts(m.get("timestamp")).unwrap_or(mtime);
+            let key = m
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or(fallback_key);
+            let model = m.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+            if by_msg.get(&key).map_or(true, |e| total >= e.1) {
+                by_msg.insert(key, (ts, total, model));
+            }
+        };
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(text) = fs::read_to_string(path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
+                        for (idx, m) in msgs.iter().enumerate() {
+                            ingest(m, format!("{}:{}", name, idx));
+                        }
+                    }
+                }
+            }
+        } else if let Ok(file) = fs::File::open(path) {
+            for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+                if !line.contains("\"tokens\"") {
+                    continue;
+                }
+                let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if obj.get("tokens").is_some() {
+                    ingest(&obj, format!("{}:{}", name, idx));
+                } else if let Some(msgs) = obj.get("$set").and_then(|s| s.get("messages")).and_then(Value::as_array) {
+                    for (j, m) in msgs.iter().enumerate() {
+                        ingest(m, format!("{}:{}:{}", name, idx, j));
+                    }
+                }
+            }
+        }
+        by_msg.into_values().collect()
+    })
+}
+
+/// Antigravity / agy transcript (`~/.gemini/antigravity*/brain/*/transcript.jsonl`) -> events.
+fn parse_antigravity_transcript(path: &Path) -> Vec<Ev> {
+    cached_parse("antigravity", path, || {
+        let mut by_step: HashMap<String, Ev> = HashMap::new();
+        let Ok(file) = fs::File::open(path) else {
+            return Vec::new();
+        };
+        let mtime = file_mtime(path);
+        for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
+            if !line.contains("\"input_tokens\"") && !line.contains("\"output_tokens\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let tot = val_u64(v.get("input_tokens")) + val_u64(v.get("cache_read_tokens")) + val_u64(v.get("output_tokens"));
+            if tot == 0 {
+                continue;
+            }
+            let ts = parse_ts(v.get("created_at")).unwrap_or(mtime);
+            let model = v.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+            let key = v
+                .get("step_index")
+                .and_then(Value::as_i64)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| idx.to_string());
+            if by_step.get(&key).map_or(true, |e| tot >= e.1) {
+                by_step.insert(key, (ts, tot, model));
+            }
+        }
+        by_step.into_values().collect()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_google(
     home: &Path,
+    now_ts: i64,
     cutoff: Option<i64>,
     _cutoff_5h: i64,
     _cutoff_7d: i64,
@@ -1091,65 +1340,45 @@ fn collect_google(
     let mut models: HashMap<String, u64> = HashMap::new();
     let mut daily: HashMap<String, u64> = HashMap::new();
     let mut all_events: Vec<(i64, u64)> = Vec::new();
-    let now_ts = Utc::now().timestamp();
 
     let gemini_root = home.join(".gemini");
+    let mut files: Vec<(bool, PathBuf)> = Vec::new();
+    // 1) Gemini CLI chat sessions.
+    let tmp_dir = gemini_root.join("tmp");
+    if tmp_dir.exists() {
+        for entry in WalkDir::new(&tmp_dir).into_iter().flatten() {
+            let p = entry.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if p.is_file() && name.starts_with("session-") && (ext == "json" || ext == "jsonl") {
+                files.push((true, p.to_path_buf()));
+            }
+        }
+    }
+    // 2) Antigravity / agy transcripts.
     for sub in ["antigravity-cli", "antigravity"] {
         let brain = gemini_root.join(sub).join("brain");
         if !brain.exists() {
             continue;
         }
         for entry in WalkDir::new(&brain).into_iter().flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
-                continue;
+            if entry.path().file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl") {
+                files.push((false, entry.path().to_path_buf()));
             }
-            let Ok(file) = fs::File::open(path) else {
-                continue;
-            };
-            let mtime = file_mtime(path);
-            let mut by_step: HashMap<String, (i64, u64, String)> = HashMap::new();
-            for (idx, line) in BufReader::new(file).lines().flatten().enumerate() {
-                if !line.contains("\"input_tokens\"") && !line.contains("\"output_tokens\"") {
-                    continue;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let inp = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cr = v.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let out = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let tot = inp + cr + out;
-                if tot == 0 {
-                    continue;
-                }
-                let ts = parse_ts(v.get("created_at")).unwrap_or(mtime);
-                let model = v
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let key = v
-                    .get("step_index")
-                    .and_then(Value::as_i64)
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| idx.to_string());
-                let replace = by_step.get(&key).map(|e| tot >= e.1).unwrap_or(true);
-                if replace {
-                    by_step.insert(key, (ts, tot, model));
-                }
+        }
+    }
+    for (is_chat, path) in files {
+        let events = if is_chat { parse_gemini_chat_file(&path) } else { parse_antigravity_transcript(&path) };
+        for (ts, tot, model) in events {
+            all_events.push((ts, tot));
+            if ts >= cutoff_hist {
+                *daily.entry(day_key(ts)).or_insert(0) += tot;
             }
-            for (ts, tot, model) in by_step.into_values() {
-                all_events.push((ts, tot));
-                if ts >= cutoff_hist {
-                    *daily.entry(day_key(ts)).or_insert(0) += tot;
-                }
-                last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
-                if cutoff.map_or(true, |c| ts >= c) {
-                    total_tokens += tot;
-                    let fam = normalize_model("gemini", &model);
-                    *models.entry(fam.to_string()).or_insert(0) += tot;
-                }
+            last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
+            if cutoff.map_or(true, |c| ts >= c) {
+                total_tokens += tot;
+                let fam = normalize_model("gemini", &model);
+                *models.entry(fam.to_string()).or_insert(0) += tot;
             }
         }
     }
@@ -1166,8 +1395,8 @@ fn collect_google(
         total_tokens,
         window_5h_tokens: w5,
         window_7d_tokens: w7,
-        avail_5h_pct: pct_from_cap(w5, caps.google_5h_m),
-        avail_7d_pct: pct_from_cap(w7, caps.google_7d_m),
+        avail_5h_pct: None,
+        avail_7d_pct: None,
         limit_5h_is_live: false,
         limit_7d_is_live: false,
         resets_5h_at,
@@ -1178,7 +1407,210 @@ fn collect_google(
     };
     let caps_live = (caps.google_5h_m * 1_000_000.0, caps.google_7d_m * 1_000_000.0);
     apply_live_overrides(&mut summary, now_ts, orca, live_cli, (0, 0), &all_events, caps_live, false, false);
+    if summary.avail_5h_pct.is_none() {
+        summary.avail_5h_pct = pct_from_cap(summary.window_5h_tokens, caps.google_5h_m);
+    }
+    if summary.avail_7d_pct.is_none() {
+        summary.avail_7d_pct = pct_from_cap(summary.window_7d_tokens, caps.google_7d_m);
+    }
     summary
+}
+
+// ---------------------------------------------------------------------------------------------
+// Best-effort additional providers (mirror of Python `_collect_generic_json_provider`).
+// ---------------------------------------------------------------------------------------------
+
+/// Number with an optional k / M suffix, as Aider prints it ("4.4k", "154", "1.2M").
+fn aider_number(num: &str, suffix: &str) -> u64 {
+    let Ok(v) = num.parse::<f64>() else { return 0 };
+    let scale = match suffix.to_ascii_lowercase().as_str() {
+        "k" => 1_000.0,
+        "m" => 1_000_000.0,
+        _ => 1.0,
+    };
+    (v * scale).round().max(0.0) as u64
+}
+
+/// Aider `.aider.chat.history.md`: `> Tokens: 4.4k sent, 2.1k cache write, 3.3k cache hit, 154
+/// received. Cost: ...`, dated at the preceding `# aider chat started at` header (local time).
+fn parse_aider_history(path: &Path) -> Vec<Ev> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mtime = file_mtime(path);
+    let mut session_ts = mtime;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix('#').map(str::trim).and_then(|r| r.strip_prefix("aider chat started at")) {
+            let stamp = rest.trim();
+            let stamp = stamp.get(..19).unwrap_or(stamp).replace('T', " ");
+            session_ts = chrono::NaiveDateTime::parse_from_str(&stamp, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .and_then(|dt| Local.from_local_datetime(&dt).single())
+                .map(|dt| dt.timestamp())
+                .unwrap_or(mtime);
+            continue;
+        }
+        let Some(pos) = t.find("Tokens:") else { continue };
+        let body = &t[pos + "Tokens:".len()..];
+        let body = body.split("Cost:").next().unwrap_or(body);
+        let (mut sent, mut received) = (0u64, 0u64);
+        for part in body.split(',') {
+            let part = part.trim().trim_end_matches('.').trim();
+            let mut it = part.splitn(2, ' ');
+            let (Some(numtok), Some(kind)) = (it.next(), it.next()) else { continue };
+            let split = numtok.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(numtok.len());
+            let n = aider_number(&numtok[..split], &numtok[split..]);
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "sent" => sent += n,
+                "received" => received += n,
+                _ => {}
+            }
+        }
+        if sent + received > 0 {
+            out.push((session_ts, sent + received, String::new()));
+        }
+    }
+    out
+}
+
+fn parse_generic_file(path: &Path) -> Vec<Ev> {
+    cached_parse("generic", path, || {
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            return parse_aider_history(path);
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let lower = text.to_lowercase();
+        if !lower.contains("token") && !lower.contains("usage") {
+            return Vec::new();
+        }
+        let mtime = file_mtime(path);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if !line.to_lowercase().contains("token") {
+                continue;
+            }
+            let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
+            if !obj.is_object() {
+                continue;
+            }
+            let usage = obj.get("usage").filter(|u| u.is_object()).unwrap_or(&obj);
+            let inp = match val_u64(usage.get("input_tokens")) {
+                0 => val_u64(usage.get("prompt_tokens")),
+                n => n,
+            };
+            let outp = match val_u64(usage.get("output_tokens")) {
+                0 => val_u64(usage.get("completion_tokens")),
+                n => n,
+            };
+            let tot = match val_u64(usage.get("total_tokens")) {
+                0 => inp + outp,
+                n => n,
+            };
+            if tot == 0 {
+                continue;
+            }
+            let ts = parse_ts(obj.get("timestamp").or_else(|| obj.get("created_at"))).unwrap_or(mtime);
+            let model = obj.get("model").and_then(Value::as_str).unwrap_or("Default").to_string();
+            out.push((ts, tot, model));
+        }
+        out
+    })
+}
+
+/// (agent, display name, accent, roots relative to home) — same table as Python.
+const GENERIC_PROVIDERS: [(&str, &str, [u8; 3], &[&[&str]]); 4] = [
+    ("opencode", "OpenCode", [139, 92, 246], &[&[".local", "share", "opencode"], &[".opencode"]]),
+    ("copilot", "GitHub Copilot", [110, 64, 201], &[&[".copilot"], &[".config", "github-copilot"]]),
+    ("cursor", "Cursor", [6, 182, 212], &[&[".cursor", "chats"], &[".cursor", "projects"]]),
+    ("aider", "Aider", [34, 197, 94], &[&[".aider.chat.history.md"], &[".aider"]]),
+];
+
+fn collect_generic(
+    home: &Path,
+    agent: &str,
+    display_name: &str,
+    accent_rgb: [u8; 3],
+    rels: &[&[&str]],
+    cutoff: Option<i64>,
+    cutoff_5h: i64,
+    cutoff_7d: i64,
+    cutoff_hist: i64,
+) -> Option<AgentSummary> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for rel in rels {
+        let root = rel.iter().fold(home.to_path_buf(), |p, part| p.join(part));
+        if root.is_file() {
+            files.push(root);
+        } else if root.is_dir() {
+            for entry in WalkDir::new(&root).into_iter().flatten() {
+                let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("");
+                if entry.path().is_file() && (ext == "json" || ext == "jsonl") {
+                    files.push(entry.path().to_path_buf());
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    // Newest 200 files.
+    files.sort_by_key(|p| std::cmp::Reverse(file_stamp(p).map(|s| s.0).unwrap_or(0)));
+    files.truncate(200);
+
+    let (mut total, mut w5, mut w7) = (0u64, 0u64, 0u64);
+    let (mut oldest_5h, mut oldest_7d): (Option<i64>, Option<i64>) = (None, None);
+    let mut last_act: Option<i64> = None;
+    let mut models: HashMap<String, u64> = HashMap::new();
+    let mut daily: HashMap<String, u64> = HashMap::new();
+    for path in &files {
+        for (ts, tot, model) in parse_generic_file(path) {
+            if ts >= cutoff_5h {
+                w5 += tot;
+                oldest_5h = Some(oldest_5h.map_or(ts, |o| o.min(ts)));
+            }
+            if ts >= cutoff_7d {
+                w7 += tot;
+                oldest_7d = Some(oldest_7d.map_or(ts, |o| o.min(ts)));
+            }
+            if ts >= cutoff_hist {
+                *daily.entry(day_key(ts)).or_insert(0) += tot;
+            }
+            last_act = Some(last_act.map_or(ts, |l| l.max(ts)));
+            if cutoff.map_or(true, |c| ts >= c) {
+                total += tot;
+                let name = if model.is_empty() { "Default".to_string() } else { model };
+                *models.entry(name).or_insert(0) += tot;
+            }
+        }
+    }
+    if w7 == 0 && total == 0 {
+        return None;
+    }
+    let mut model_usage: Vec<(String, u64)> = models.into_iter().collect();
+    model_usage.sort_by(|a, b| b.1.cmp(&a.1));
+    Some(AgentSummary {
+        agent: agent.into(),
+        display_name: display_name.into(),
+        tier: "CLI".into(),
+        logo_kind: agent.into(),
+        accent_rgb,
+        total_tokens: total,
+        window_5h_tokens: w5,
+        window_7d_tokens: w7,
+        avail_5h_pct: None,
+        avail_7d_pct: None,
+        limit_5h_is_live: false,
+        limit_7d_is_live: false,
+        resets_5h_at: oldest_5h.map(|o| o + 5 * 3600),
+        resets_7d_at: oldest_7d.map(|o| o + 7 * 86400),
+        last_activity: last_act,
+        model_usage,
+        daily_tokens: daily,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1224,10 +1656,15 @@ fn find_orca_readings_path(home: &Path) -> Option<PathBuf> {
 }
 
 fn read_orca_quota_cache(home: &Path) -> LiveQuotaMap {
+    match find_orca_readings_path(home) {
+        Some(path) => read_orca_file(&path),
+        None => HashMap::new(),
+    }
+}
+
+/// Reads only [recorded time, used %, reset time] per series from an Orca readings file.
+fn read_orca_file(path: &Path) -> LiveQuotaMap {
     let mut out: LiveQuotaMap = HashMap::new();
-    let Some(path) = find_orca_readings_path(home) else {
-        return out;
-    };
     let Ok(text) = fs::read_to_string(path) else {
         return out;
     };
@@ -1263,11 +1700,11 @@ fn read_orca_quota_cache(home: &Path) -> LiveQuotaMap {
             _ => continue,
         };
         let rec_ts = parse_ts(last.first()).unwrap_or(0);
-        let used_pct = last
-            .get(1)
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            .clamp(0.0, 100.0);
+        // A point without a percentage is skipped (it is not "0% used").
+        let Some(used_pct) = last.get(1).and_then(Value::as_f64) else {
+            continue;
+        };
+        let used_pct = used_pct.clamp(0.0, 100.0);
         let resets_at = last.get(2).and_then(|x| parse_ts(Some(x)));
         let rd = LiveQuotaReading {
             rec_ts,
@@ -1283,6 +1720,33 @@ fn read_orca_quota_cache(home: &Path) -> LiveQuotaMap {
     out
 }
 
+/// Runs `cmd`, returning its stdout if it exits successfully within `timeout`; a hung process is
+/// killed (Python uses `subprocess.run(..., timeout=15)`).
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status.filter(|st| st.success()).map(|_| out)
+}
+
 pub fn sync_live_cli_quotas() -> LiveQuotaMap {
     let mut out: LiveQuotaMap = HashMap::new();
     let mut cmd = Command::new("agy");
@@ -1292,54 +1756,48 @@ pub fn sync_live_cli_quotas() -> LiveQuotaMap {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    if let Ok(output) = cmd.output() {
-        if output.status.success() {
-            if let Ok(text) = String::from_utf8(output.stdout) {
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    if let Some(groups) = v
-                        .get("command")
-                        .and_then(|c| c.get("data"))
-                        .and_then(|d| d.get("groups"))
-                        .and_then(Value::as_array)
-                    {
-                        let now_ts = Utc::now().timestamp();
-                        let mut g5 = None;
-                        let mut g7 = None;
-                        for g in groups {
-                            if let Some(buckets) = g.get("buckets").and_then(Value::as_array) {
-                                for b in buckets {
-                                    let bid = b
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_lowercase();
-                                    let Some(rem) =
-                                        b.get("remaining_fraction").and_then(Value::as_f64)
-                                    else {
-                                        continue;
-                                    };
-                                    let used_pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
-                                    let resets_at = parse_ts(b.get("reset_time"));
-                                    let rd = LiveQuotaReading {
-                                        rec_ts: now_ts,
-                                        used_pct,
-                                        resets_at,
-                                    };
-                                    if bid == "gemini-5h" {
-                                        g5 = Some(rd);
-                                    } else if bid == "gemini-weekly" {
-                                        g7 = Some(rd);
-                                    }
-                                }
-                            }
-                        }
-                        if g5.is_some() || g7.is_some() {
-                            out.insert("gemini".to_string(), (g5, g7));
-                        }
-                    }
-                }
+    let Some(text) = run_with_timeout(cmd, Duration::from_secs(15)) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    let Some(groups) = v
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    let now_ts = Utc::now().timestamp();
+    let mut g5 = None;
+    let mut g7 = None;
+    for g in groups {
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for b in buckets {
+            let bid = b.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let Some(rem) = b.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            let used_pct = ((1.0 - rem) * 100.0).clamp(0.0, 100.0);
+            let resets_at = parse_ts(b.get("reset_time"));
+            let rd = LiveQuotaReading {
+                rec_ts: now_ts,
+                used_pct,
+                resets_at,
+            };
+            if bid == "gemini-5h" {
+                g5 = Some(rd);
+            } else if bid == "gemini-weekly" {
+                g7 = Some(rd);
             }
         }
+    }
+    if g5.is_some() || g7.is_some() {
+        out.insert("gemini".to_string(), (g5, g7));
     }
     out
 }
@@ -1371,6 +1829,8 @@ fn apply_live_overrides(
             }
         }
         let Some(rd) = best else { continue };
+        // Shared rule (Python & Rust): a live reading replaces the base reading only when newer.
+        // The base time is 0 when the summary has no server-based value yet.
         let base_ts = if is_5h { existing_ts.0 } else { existing_ts.1 };
         if base_ts > 0 && rd.rec_ts <= base_ts {
             continue;
@@ -1427,22 +1887,47 @@ pub fn collect_all(
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let now = Utc::now().timestamp();
+    let orca = read_orca_quota_cache(&home);
+    collect_all_at(&home, Utc::now().timestamp(), timeframe, caps, live_cli, &orca)
+}
+
+/// `collect_all` with an explicit home folder, clock and Orca readings (used by the shared
+/// Python / Rust fixture tests).
+pub fn collect_all_at(
+    home: &Path,
+    now: i64,
+    timeframe: Timeframe,
+    caps: &CustomCaps,
+    live_cli: &LiveQuotaMap,
+    orca: &LiveQuotaMap,
+) -> Vec<AgentSummary> {
     let cutoff = timeframe.cutoff_secs(now);
     let cutoff_5h = now - 5 * 3600;
     let cutoff_7d = now - 7 * 86400;
     let cutoff_hist = now - 375 * 86400;
-    let orca = read_orca_quota_cache(&home);
 
+    // Each provider is isolated: a panic in one collector must not hide the others.
+    let guarded = |f: &dyn Fn() -> Option<AgentSummary>| -> Option<AgentSummary> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
+    };
     let mut out = Vec::new();
     if home.join(".claude").exists() {
-        out.push(collect_claude(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, &orca, live_cli));
+        out.extend(guarded(&|| {
+            Some(collect_claude(home, now, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, orca, live_cli))
+        }));
     }
     if home.join(".codex").exists() {
-        out.push(collect_openai(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, &orca, live_cli));
+        out.extend(guarded(&|| {
+            Some(collect_openai(home, now, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, orca, live_cli))
+        }));
     }
     if home.join(".gemini").exists() {
-        out.push(collect_google(&home, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, &orca, live_cli));
+        out.extend(guarded(&|| {
+            Some(collect_google(home, now, cutoff, cutoff_5h, cutoff_7d, cutoff_hist, caps, orca, live_cli))
+        }));
+    }
+    for (agent, name, rgb, rels) in GENERIC_PROVIDERS {
+        out.extend(guarded(&|| collect_generic(home, agent, name, rgb, rels, cutoff, cutoff_5h, cutoff_7d, cutoff_hist)));
     }
     out
 }
@@ -1541,6 +2026,19 @@ mod quota_projection_tests {
         assert!(!live);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn hung_cli_is_killed_after_timeout() {
+        let start = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("5");
+        assert!(super::run_with_timeout(cmd, std::time::Duration::from_millis(300)).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        let mut ok = std::process::Command::new("echo");
+        ok.arg("hi");
+        assert_eq!(super::run_with_timeout(ok, std::time::Duration::from_secs(5)).as_deref(), Some("hi\n"));
+    }
+
     #[test]
     fn reading_without_time_is_never_live() {
         let now = 1_800_000_000i64;
@@ -1548,5 +2046,98 @@ mod quota_projection_tests {
             project_quota_reading(&[], 5 * H, now, 0, Some(30.0), Some(now + H), 0.0, false, false).unwrap();
         assert_eq!(used, 30.0);
         assert!(!live);
+    }
+}
+
+#[cfg(test)]
+mod parity_fixtures {
+    //! Runs the shared fixtures in tests/fixtures/parity (same cases as Python
+    //! tests/test_parity_fixtures.py). Only fields listed in each case.json are compared.
+    use super::*;
+
+    fn summarize(s: &AgentSummary) -> HashMap<&'static str, Value> {
+        let f = |v: Option<f32>| v.map(|x| Value::from(x as f64)).unwrap_or(Value::Null);
+        let i = |v: Option<i64>| v.map(Value::from).unwrap_or(Value::Null);
+        HashMap::from([
+            ("total_tokens", Value::from(s.total_tokens)),
+            ("window_5h_tokens", Value::from(s.window_5h_tokens)),
+            ("window_7d_tokens", Value::from(s.window_7d_tokens)),
+            ("avail_5h_pct", f(s.avail_5h_pct)),
+            ("avail_7d_pct", f(s.avail_7d_pct)),
+            ("live_5h", Value::from(s.limit_5h_is_live)),
+            ("live_7d", Value::from(s.limit_7d_is_live)),
+            ("resets_5h_at", i(s.resets_5h_at)),
+            ("resets_7d_at", i(s.resets_7d_at)),
+        ])
+    }
+
+    fn timeframe(name: &str) -> Timeframe {
+        match name {
+            "5h" => Timeframe::FiveH,
+            "today" => Timeframe::Today,
+            "7d" => Timeframe::SevenD,
+            "30d" => Timeframe::ThirtyD,
+            _ => Timeframe::All,
+        }
+    }
+
+    #[test]
+    fn parity_fixtures() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("tests").join("fixtures").join("parity");
+        let mut dirs: Vec<PathBuf> = fs::read_dir(&root)
+            .expect("tests/fixtures/parity exists")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("case.json").is_file())
+            .collect();
+        dirs.sort();
+        assert!(!dirs.is_empty());
+        let mut failures: Vec<String> = Vec::new();
+        for dir in dirs {
+            let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            let case: Value = serde_json::from_str(&fs::read_to_string(dir.join("case.json")).unwrap()).unwrap();
+            let home = dir.join("home");
+            let now = case["now"].as_i64().unwrap();
+            let orca_path = home.join(".config").join("orca").join("orca-usage-readings.json");
+            let orca = if orca_path.is_file() { read_orca_file(&orca_path) } else { HashMap::new() };
+            TEST_CAP_STORE.with(|c| c.borrow_mut().clear());
+            let got: HashMap<String, HashMap<&'static str, Value>> = collect_all_at(
+                &home,
+                now,
+                timeframe(case["timeframe"].as_str().unwrap_or("all")),
+                &CustomCaps::default(),
+                &HashMap::new(),
+                &orca,
+            )
+            .iter()
+            .map(|s| (s.agent.clone(), summarize(s)))
+            .collect();
+            let expected = case["agents"].as_object().unwrap();
+            let mut got_agents: Vec<&String> = got.keys().collect();
+            got_agents.sort();
+            let mut want_agents: Vec<&String> = expected.keys().collect();
+            want_agents.sort();
+            if got_agents != want_agents {
+                failures.push(format!("{name}: providers {got_agents:?} != {want_agents:?}"));
+                continue;
+            }
+            for (agent, fields) in expected {
+                for (field, want) in fields.as_object().unwrap() {
+                    let have = got[agent].get(field.as_str()).cloned().unwrap_or(Value::Null);
+                    let ok = match (want, &have) {
+                        (Value::Null, h) => h.is_null(),
+                        (Value::Bool(w), h) => h.as_bool() == Some(*w),
+                        (w, h) => match (w.as_f64(), h.as_f64()) {
+                            (Some(w), Some(h)) => (w - h).abs() <= if field.starts_with("resets_") { 1.0 } else { 0.01 },
+                            _ => false,
+                        },
+                    };
+                    if !ok {
+                        failures.push(format!("{name}/{agent}.{field}: got {have}, want {want}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "parity fixture mismatches:\n{}", failures.join("\n"));
     }
 }

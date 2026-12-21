@@ -1,0 +1,14 @@
+{
+  "description": "A non-numeric token field reads as 0 instead of stopping the refresh; the Claude card is still collected.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "opencode": {
+      "total_tokens": 125,
+      "window_5h_tokens": 125
+    },
+    "claude": {
+      "total_tokens": 2000000
+    }
+  }
+}

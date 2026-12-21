@@ -1,0 +1,11 @@
+{
+  "description": "Aider's markdown history is parsed from its 'Tokens: ... sent, ... received' lines: 4400 + 154 + 1200 + 80. Times come from the local-time session header, so only time-zone-independent fields are checked.",
+  "now": 1800000000,
+  "timeframe": "all",
+  "agents": {
+    "aider": {
+      "total_tokens": 5834,
+      "window_7d_tokens": 5834
+    }
+  }
+}

@@ -1,0 +1,2 @@
+{"timestamp": "2027-01-15T07:58:20Z", "token_event": true, "usage": {"input_tokens": "n/a", "output_tokens": 5}}
+{"timestamp": "2027-01-15T07:59:10Z", "model": "m1", "usage": {"prompt_tokens": 100, "completion_tokens": 20}}
