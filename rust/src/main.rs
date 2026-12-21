@@ -5,7 +5,8 @@ mod collectors;
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use collectors::{
     collect_all, format_relative_time, format_reset_time_and_eta, format_tokens,
-    claude_poll_reading, clear_claude_usage_poll, poll_claude_usage, should_auto_sync_cli, sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
+    claude_poll_reading, clear_claude_usage_poll, clear_openai_usage_poll, openai_poll_reading, poll_claude_usage,
+    poll_openai_usage, should_auto_sync_cli, sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
 };
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -14,7 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.15.1";
+const APP_VERSION: &str = "0.1.15.2";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -607,6 +608,8 @@ struct TokenMeterApp {
     live_cli_sync: bool,
     /// Opt-in online poll of Claude usage (reads Claude Code's sign-in token; see collectors).
     claude_usage_poll: bool,
+    /// Opt-in online poll of OpenAI (Codex) usage (reads the Codex CLI's sign-in token).
+    openai_usage_poll: bool,
     live_cli_quotas: LiveQuotaMap,
     cli_sync_rx: Option<Receiver<LiveQuotaMap>>,
     last_cli_sync_ts: i64,
@@ -661,6 +664,7 @@ impl TokenMeterApp {
             rx: None,
             live_cli_sync: false,
             claude_usage_poll: false,
+            openai_usage_poll: false,
             live_cli_quotas: HashMap::new(),
             cli_sync_rx: None,
             last_cli_sync_ts: 0,
@@ -687,6 +691,7 @@ impl TokenMeterApp {
         let caps = self.caps.clone();
         let mut live_cli = self.live_cli_quotas.clone();
         let poll = self.claude_usage_poll;
+        let poll_openai = self.openai_usage_poll;
         let force = self.manual_stage == ManualRefreshStage::Fetch;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -696,6 +701,12 @@ impl TokenMeterApp {
                 poll_claude_usage(force);
                 if let Some(r) = claude_poll_reading() {
                     live_cli.insert("claude".into(), r);
+                }
+            }
+            if poll_openai {
+                poll_openai_usage(force);
+                if let Some(r) = openai_poll_reading() {
+                    live_cli.insert("codex".into(), r);
                 }
             }
             let data = collect_all(tf, &caps, &live_cli);
@@ -1862,6 +1873,16 @@ impl eframe::App for TokenMeterApp {
                             {
                                 if !self.claude_usage_poll {
                                     clear_claude_usage_poll();
+                                }
+                                self.trigger_refresh();
+                            }
+                            if ui
+                                .checkbox(&mut self.openai_usage_poll, "OpenAI usage poll (online, opt-in)")
+                                .on_hover_text("Reads the Codex CLI's sign-in token and asks chatgpt.com for your 5h / weekly usage when local readings are stale")
+                                .changed()
+                            {
+                                if !self.openai_usage_poll {
+                                    clear_openai_usage_poll();
                                 }
                                 self.trigger_refresh();
                             }
