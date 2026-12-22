@@ -338,6 +338,24 @@ def format_reset_time_and_eta(resets_at: float | None, include_date: bool = Fals
     return f"{clock} ({eta})"
 
 
+# Shown instead of a countdown while no 5h window is running (Python & Rust `RESET_IDLE_TEXT`).
+RESET_IDLE_TEXT = "on next use"
+
+
+def is_5h_idle(summary: AgentSummary) -> bool:
+    """True when Claude has no 5h window running, so there is no reset time to count down to.
+
+    Claude's 5h window starts with the first message after the previous window ends. Mirrors Rust.
+    """
+    return (
+        summary.agent == "claude"
+        and summary.limit_5h_resets_at is None
+        and summary.window_5h_tokens == 0
+        and summary.avail_5h_pct is not None
+        and summary.avail_5h_pct >= 99.5
+    )
+
+
 def _day_key(ts: float) -> str:
     return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
 
@@ -779,6 +797,8 @@ class UsageCollector:
         self._claude_poll_attempt_ts = 0.0
         self._claude_poll_ok_ts = 0.0
         self._claude_poll_backoff_until = 0.0
+        # Why the last poll gave no reading: "" (fine), "signin" or "failed".
+        self.claude_poll_issue = ""
         self._http_get = _http_get_json  # injectable for tests
         self._openai_poll_attempt_ts = 0.0
         self._openai_poll_ok_ts = 0.0
@@ -925,7 +945,9 @@ class UsageCollector:
         token = read_claude_oauth_token(self.home, now)
         if token is None:
             self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
-            log.info("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)")
+            if self.claude_poll_issue != "signin":  # log once, not on every retry
+                log.warning("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)")
+            self.claude_poll_issue = "signin"
             return False
         headers = {
             "Authorization": f"Bearer {token}",
@@ -937,15 +959,18 @@ class UsageCollector:
             data = self._http_get(CLAUDE_USAGE_URL, headers, CLAUDE_POLL_TIMEOUT_SECS)
         except Exception as exc:  # noqa: BLE001 - network / HTTP errors (messages carry no token)
             self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            self.claude_poll_issue = "failed"
             log.warning("Claude usage poll failed: %s", getattr(exc, "code", None) or type(exc).__name__)
             return False
         parsed = parse_claude_usage_response(data, now)
         if not parsed:
             self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
+            self.claude_poll_issue = "failed"
             log.warning("Claude usage poll: unexpected response shape")
             return False
         self._live_cli_quotas["claude"] = parsed
         self._claude_poll_ok_ts = now
+        self.claude_poll_issue = ""
         self._claude_poll_backoff_until = 0.0
         return True
 
@@ -990,6 +1015,7 @@ class UsageCollector:
         """Drops the last polled reading (used when the poll is switched off)."""
         self._live_cli_quotas.pop("claude", None)
         self._claude_poll_ok_ts = 0.0
+        self.claude_poll_issue = ""
 
     def _apply_live_cache_overrides(
         self,

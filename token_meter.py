@@ -34,6 +34,7 @@ from backgrounds import ScenicBackdropCanvas
 from charts import ActivityHeatmapCard, DailyStackedBarCard
 from collectors import (
     DEFAULT_CUSTOM_LIMITS,
+    RESET_IDLE_TEXT,
     TIMEFRAME_LABELS,
     TIMEFRAMES,
     AgentSummary,
@@ -42,6 +43,7 @@ from collectors import (
     format_reset_countdown,
     format_reset_time_and_eta,
     format_tokens,
+    is_5h_idle,
     should_auto_sync_cli,
 )
 from icons import draw_provider_logo
@@ -55,6 +57,7 @@ from panels import (
 from status_logic import (  # noqa: F401 - re-exported for compatibility
     _join_names,
     _parse_version_tuple,
+    claude_poll_notice,
     compute_burn_eta_minutes,
     compute_mascot_eye_mood,
     compute_quota_status_message,
@@ -110,7 +113,7 @@ if sys.platform == "win32":
 
 APP_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "0.1.15.3"
+APP_VERSION = "0.1.15.4"
 RELEASES_API_URL = "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest"
 RELEASES_PAGE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/releases/latest"
 ISSUES_CHOOSE_URL = "https://github.com/phy6geniuxGH/just_a_token_meter/issues/new/choose"
@@ -524,6 +527,7 @@ class WindowBarRow(tk.Frame):
         self._share_denom: int = 0
         self._is_live: bool = False
         self._resets_at: float | None = None
+        self._reset_idle = False
         self._burn_eta_mins: float | None = None
         self._weekly_guard_pct: float | None = None
         self._warn_color: str | None = None
@@ -668,6 +672,7 @@ class WindowBarRow(tk.Frame):
             avail_pct=self._avail_pct,
             is_live=self._is_live,
             resets_at=self._resets_at,
+            reset_idle=self._reset_idle,
         )
 
     def apply_theme(
@@ -836,8 +841,8 @@ class WindowBarRow(tk.Frame):
                 c.create_line(tx, y0 + 1, tx, y1 - 1, fill=tick_col, width=1.5)
 
         # Reset countdown pill embedded on right end of the bar
-        eta = format_reset_countdown(self._resets_at)
-        if eta and w >= 72:
+        eta = RESET_IDLE_TEXT if self._reset_idle else format_reset_countdown(self._resets_at)
+        if eta and w >= (110 if self._reset_idle else 72):
             pill_txt = f"↻ {eta}"
             pill_w = min(w - 10, max(44, len(pill_txt) * 6 + 10))
             px0 = w - pill_w - 3
@@ -862,7 +867,9 @@ class WindowBarRow(tk.Frame):
         burn_eta_mins: float | None = None,
         weekly_guard_pct: float | None = None,
         as_of: float = 0.0,
+        reset_idle: bool = False,
     ) -> None:
+        self._reset_idle = reset_idle
         self._tokens = tokens
         self._share_denom = share_denominator
         self._avail_pct = avail_pct
@@ -1097,6 +1104,16 @@ class AgentCard(tk.Frame):
         )
         self.activity_lbl.pack(side="left", padx=(6, 0))
 
+        # Shown only while the opt-in Claude usage poll is failing (see claude_poll_notice).
+        self.notice_lbl = tk.Label(
+            self.top_row,
+            text="",
+            bg=palette.bg_card,
+            fg=COLORBLIND_WARN_AMBER if palette.colorblind else WARN_AMBER,
+            font=("Segoe UI Semibold", 7),
+        )
+        self._notice_tip = attach_tooltip(self.notice_lbl, "")
+
         self.total_lbl = tk.Label(
             self.top_row,
             text="0",
@@ -1147,7 +1164,11 @@ class AgentCard(tk.Frame):
             font=("Segoe UI", 7),
         )
         self.reset_5h_lbl.pack(side="left")
-        attach_tooltip(self.reset_5h_lbl, "Next 5-hour window reset time and remaining duration")
+        attach_tooltip(
+            self.reset_5h_lbl,
+            "Next 5-hour window reset time and remaining duration. \"on next use\": no window is running; "
+            "the next message starts one",
+        )
 
         self.reset_7d_lbl = tk.Label(
             self.reset_row,
@@ -1248,6 +1269,7 @@ class AgentCard(tk.Frame):
         self.name_lbl.config(bg=bg)
         self.best_badge.config(bg=bg)
         self.activity_lbl.config(bg=bg)
+        self.notice_lbl.config(bg=bg)
         self.total_lbl.config(bg=bg)
         self.models_frame.config(bg=bg)
         self.reset_row.config(bg=bg)
@@ -1293,6 +1315,7 @@ class AgentCard(tk.Frame):
         self.tier_lbl.config(bg=p.bg_pill, fg=self.accent)
         self.best_badge.config(bg=bg, fg="#009E73" if p.colorblind else "#4ADE80")
         self.activity_lbl.config(bg=bg, fg=p.text_muted)
+        self.notice_lbl.config(bg=bg, fg=COLORBLIND_WARN_AMBER if p.colorblind else WARN_AMBER)
         self.total_lbl.config(bg=bg, fg=p.text_primary)
         self.models_frame.config(bg=bg)
         self.reset_row.config(bg=bg)
@@ -1404,6 +1427,7 @@ class AgentCard(tk.Frame):
         is_best: bool = False,
         burn_eta_mins: float | None = None,
         weekly_guard_pct: float | None = None,
+        poll_notice: tuple[str, str] | None = None,
     ) -> None:
         self._is_refreshed = is_refreshed
         self.name_lbl.config(text=summary.display_name)
@@ -1434,6 +1458,16 @@ class AgentCard(tk.Frame):
         self.total_lbl.config(text=format_tokens(summary.total_tokens))
         self.activity_lbl.config(text=format_relative_time(summary.last_activity))
 
+        if poll_notice:
+            self.notice_lbl.config(text=poll_notice[0])
+            self._notice_tip.text = poll_notice[1]
+            if not self.notice_lbl.winfo_ismapped():
+                # Packed last, so a narrow card clips the notice and not the total.
+                self.notice_lbl.pack(side="left", padx=(6, 0))
+        elif self.notice_lbl.winfo_ismapped():
+            self.notice_lbl.pack_forget()
+
+        idle_5h = is_5h_idle(summary)
         self.bar_5h.update_bar(
             tokens=summary.window_5h_tokens,
             share_denominator=total_5h_all,
@@ -1442,6 +1476,7 @@ class AgentCard(tk.Frame):
             resets_at=summary.limit_5h_resets_at,
             burn_eta_mins=burn_eta_mins,
             as_of=summary.limit_5h_as_of,
+            reset_idle=idle_5h,
         )
         self.bar_7d.update_bar(
             tokens=summary.window_7d_tokens,
@@ -1454,7 +1489,7 @@ class AgentCard(tk.Frame):
         )
         self._render_model_chips(summary.model_usage)
 
-        r5 = format_reset_time_and_eta(summary.limit_5h_resets_at, include_date=False)
+        r5 = RESET_IDLE_TEXT if idle_5h else format_reset_time_and_eta(summary.limit_5h_resets_at, include_date=False)
         r7 = format_reset_time_and_eta(summary.limit_7d_resets_at, include_date=True)
         self.reset_5h_lbl.config(text=f"5h ↻ {r5}")
         self.reset_7d_lbl.config(text=f"Wk ↻ {r7}")
@@ -4339,6 +4374,13 @@ class TokenMeterApp:
                     is_best=is_best,
                     burn_eta_mins=burn_eta,
                     weekly_guard_pct=wk_guard,
+                    poll_notice=(
+                        claude_poll_notice(
+                            self.collector.claude_poll_issue, s.limit_5h_is_live or s.limit_7d_is_live
+                        )
+                        if s.agent == "claude" and self.claude_usage_poll
+                        else None
+                    ),
                 )
             cp = self.compact_pills.get(s.agent)
             if cp:
