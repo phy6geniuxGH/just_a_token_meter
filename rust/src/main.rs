@@ -5,6 +5,7 @@ mod collectors;
 use chrono::{Datelike, Duration as ChronoDuration, Local};
 use collectors::{
     collect_all, format_relative_time, format_reset_time_and_eta, format_tokens,
+    claude_poll_issue, claude_poll_notice, is_5h_idle, RESET_IDLE_TEXT,
     claude_poll_reading, clear_claude_usage_poll, clear_openai_usage_poll, openai_poll_reading, poll_claude_usage,
     poll_openai_usage, should_auto_sync_cli, sync_live_cli_quotas, AgentSummary, CustomCaps, LiveQuotaMap, Timeframe,
 };
@@ -15,7 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP_VERSION: &str = "0.1.15.3";
+const APP_VERSION: &str = "0.1.15.4";
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/phy6geniuxGH/just_a_token_meter/releases/latest";
 const RELEASES_PAGE_URL: &str =
@@ -2209,6 +2210,17 @@ impl eframe::App for TokenMeterApp {
                                         .size(10.0)
                                         .color(text_muted),
                                 );
+                                if s.agent == "claude" && self.claude_usage_poll {
+                                    let live = s.limit_5h_is_live || s.limit_7d_is_live;
+                                    if let Some((txt, tip)) = claude_poll_notice(claude_poll_issue(), live) {
+                                        let col = if self.colorblind {
+                                            Color32::from_rgb(240, 228, 66)
+                                        } else {
+                                            Color32::from_rgb(245, 158, 11)
+                                        };
+                                        ui.label(RichText::new(txt).size(9.0).color(col)).on_hover_text(tip);
+                                    }
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(format_tokens(s.total_tokens))
@@ -2370,8 +2382,14 @@ impl eframe::App for TokenMeterApp {
                                                 }
 
                                                 // Embedded reset countdown pill on right side of track
-                                                if let Some(eta) = format_compact_eta(resets_at) {
-                                                    if rect.width() >= 76.0 {
+                                                let idle = tag == "5h" && is_5h_idle(s);
+                                                let eta_txt = if idle {
+                                                    Some(RESET_IDLE_TEXT.to_string())
+                                                } else {
+                                                    format_compact_eta(resets_at)
+                                                };
+                                                if let Some(eta) = eta_txt {
+                                                    if rect.width() >= if idle { 110.0 } else { 76.0 } {
                                                         let pill_txt = format!("↻ {}", eta);
                                                         let pill_w = (pill_txt.len() as f32 * 5.8 + 10.0).clamp(42.0, rect.width() - 8.0);
                                                         let pr = Rect::from_min_max(
@@ -2534,7 +2552,11 @@ impl eframe::App for TokenMeterApp {
                                 ui.label(
                                     RichText::new(format!(
                                         "5h ↻ {}",
-                                        format_reset_time_and_eta(s.resets_5h_at, false)
+                                        if is_5h_idle(s) {
+                                            RESET_IDLE_TEXT.to_string()
+                                        } else {
+                                            format_reset_time_and_eta(s.resets_5h_at, false)
+                                        }
                                     ))
                                     .size(9.5)
                                     .color(text_muted),

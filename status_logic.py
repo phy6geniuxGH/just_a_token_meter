@@ -283,3 +283,25 @@ def peek_geometry(
     if edge == "bottom":
         return x, wb - strip, w, strip
     return x, y, w, h
+
+
+def claude_poll_notice(issue: str, has_live_reading: bool) -> tuple[str, str] | None:
+    """(badge text, tooltip) for a failing Claude usage poll, or None. Mirrors Rust `claude_poll_notice`.
+
+    Nothing is shown while a bar is live: Claude Code itself may have refreshed the reading.
+    """
+    if has_live_reading:
+        return None
+    if issue == "signin":
+        return (
+            "⚠ Sign-in needed",
+            "Claude usage check is on, but the Claude Code sign-in is missing or expired. "
+            "Send a message in the Claude Code CLI to renew it. Until then the bars are estimates.",
+        )
+    if issue == "failed":
+        return (
+            "⚠ Usage check failed",
+            "The last Claude usage check failed. It retries automatically; "
+            "until then the bars are estimates.",
+        )
+    return None

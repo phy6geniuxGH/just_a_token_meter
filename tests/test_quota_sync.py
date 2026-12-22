@@ -732,6 +732,82 @@ class TestClaudeUsagePoll(unittest.TestCase):
             c2._http_get.assert_not_called()
 
 
+class TestClaudeIdleWindow(unittest.TestCase):
+    """No 5h window running: the bar says so instead of showing nothing. Matches Rust
+    `claude_idle_window_label_and_poll_notice`."""
+
+    NOW = 1_800_000_000.0
+
+    def _collect(self, tmp: str, five: dict, poll: dict | None = None) -> collectors.AgentSummary:
+        home = pathlib.Path(tmp)
+        (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+        cuu = {"fetchedAtMs": int((self.NOW - 3 * 3600) * 1000), "utilization": {"five_hour": five}}
+        (home / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": cuu}), encoding="utf-8")
+        c = collectors.UsageCollector(home=home, now_fn=lambda: self.NOW)
+        if poll is not None:
+            c._live_cli_quotas["claude"] = collectors.parse_claude_usage_response(poll, self.NOW)
+        with mock.patch.object(c, "_find_orca_readings_path", return_value=None):
+            return c.collect_claude(self.NOW - 18000, self.NOW - 18000, self.NOW - 7 * 86400, self.NOW - 30 * 86400)
+
+    def test_expired_window_is_idle(self) -> None:
+        # Screenshot case: last reading 3 h old, its window has ended, nothing used since.
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._collect(tmp, {"utilization": 12.0, "resets_at": self.NOW - 3600})
+        self.assertIsNone(s.limit_5h_resets_at)
+        self.assertTrue(collectors.is_5h_idle(s))
+
+    def test_live_reading_without_reset_time_is_idle(self) -> None:
+        poll = {"five_hour": {"utilization": 0.0, "resets_at": None}}
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._collect(tmp, {"utilization": 12.0, "resets_at": self.NOW - 3600}, poll)
+        self.assertTrue(s.limit_5h_is_live)
+        self.assertTrue(collectors.is_5h_idle(s))
+
+    def test_running_or_unknown_windows_are_not_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self._collect(tmp, {"utilization": 0.0, "resets_at": self.NOW + 3600})
+        self.assertFalse(collectors.is_5h_idle(s))  # window running: countdown
+        s.limit_5h_resets_at = None
+        s.avail_5h_pct = 80.0
+        self.assertFalse(collectors.is_5h_idle(s))  # used elsewhere, reset time unknown
+        s.avail_5h_pct = None
+        self.assertFalse(collectors.is_5h_idle(s))  # no reading at all
+        s.avail_5h_pct = 100.0
+        s.agent = "codex"
+        self.assertFalse(collectors.is_5h_idle(s))
+
+    def test_poll_notice(self) -> None:
+        notice = status_logic.claude_poll_notice
+        self.assertIsNone(notice("", False))
+        self.assertIsNone(notice("signin", True))  # Claude Code refreshed the reading itself
+        self.assertEqual((notice("signin", False) or ("",))[0], "\u26a0 Sign-in needed")
+        self.assertEqual((notice("failed", False) or ("",))[0], "\u26a0 Usage check failed")
+
+    def test_poll_issue_is_set_logged_once_and_cleared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            clock = [self.NOW]
+            c = collectors.UsageCollector(home=home, now_fn=lambda: clock[0])
+            with self.assertLogs("token_meter.collectors", level="WARNING") as logs:
+                c.poll_claude_usage()
+                clock[0] += 3600
+                c.poll_claude_usage()
+            self.assertEqual(len(logs.output), 1)
+            self.assertEqual(c.claude_poll_issue, "signin")
+            (home / ".claude").mkdir()
+            cred = {"claudeAiOauth": {"accessToken": "tok", "expiresAt": int((self.NOW + 90000) * 1000)}}
+            (home / ".claude" / ".credentials.json").write_text(json.dumps(cred), encoding="utf-8")
+            clock[0] += 3600
+            c._http_get = mock.Mock(side_effect=OSError("down"))
+            with self.assertLogs("token_meter.collectors", level="WARNING"):
+                c.poll_claude_usage()
+            self.assertEqual(c.claude_poll_issue, "failed")
+            clock[0] += 3600
+            c._http_get = mock.Mock(return_value={"five_hour": {"utilization": 1.0, "resets_at": None}})
+            self.assertTrue(c.poll_claude_usage())
+            self.assertEqual(c.claude_poll_issue, "")
+
+
 class TestOpenAIUsagePoll(unittest.TestCase):
     """Opt-in OpenAI (Codex) usage poll. Parsing cases match Rust `openai_usage_response_and_token`."""
 

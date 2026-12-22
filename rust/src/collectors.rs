@@ -133,6 +133,18 @@ pub fn format_relative_time(ts: Option<i64>) -> String {
     }
 }
 
+/// Shown instead of a countdown while no 5h window is running (Python & Rust `RESET_IDLE_TEXT`).
+pub const RESET_IDLE_TEXT: &str = "on next use";
+
+/// True when Claude has no 5h window running, so there is no reset time to count down to.
+/// Claude's 5h window starts with the first message after the previous window ends. Mirrors Python.
+pub fn is_5h_idle(s: &AgentSummary) -> bool {
+    s.agent == "claude"
+        && s.resets_5h_at.is_none()
+        && s.window_5h_tokens == 0
+        && s.avail_5h_pct.map_or(false, |p| p >= 99.5)
+}
+
 pub fn format_reset_time_and_eta(ts: Option<i64>, include_date: bool) -> String {
     let Some(t) = ts else {
         return "—".into();
@@ -1862,8 +1874,39 @@ pub fn read_claude_oauth_token(home: &Path, now_ts: i64) -> Option<String> {
     Some(token.to_string())
 }
 
+/// Why the last Claude usage poll gave no reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PollIssue {
+    #[default]
+    None,
+    SignIn,
+    Failed,
+}
+
+/// (badge text, tooltip) for a failing Claude usage poll. Mirrors Python `claude_poll_notice`.
+/// Nothing is shown while a bar is live: Claude Code itself may have refreshed the reading.
+pub fn claude_poll_notice(issue: PollIssue, has_live_reading: bool) -> Option<(&'static str, &'static str)> {
+    if has_live_reading {
+        return None;
+    }
+    match issue {
+        PollIssue::None => None,
+        PollIssue::SignIn => Some((
+            "⚠ Sign-in needed",
+            "Claude usage check is on, but the Claude Code sign-in is missing or expired. \
+             Send a message in the Claude Code CLI to renew it. Until then the bars are estimates.",
+        )),
+        PollIssue::Failed => Some((
+            "⚠ Usage check failed",
+            "The last Claude usage check failed. It retries automatically; \
+             until then the bars are estimates.",
+        )),
+    }
+}
+
 #[derive(Default)]
 struct ClaudePollState {
+    issue: PollIssue,
     attempt_ts: i64,
     ok_ts: i64,
     backoff_until: i64,
@@ -1914,7 +1957,14 @@ pub fn poll_claude_usage(force: bool) -> bool {
     };
     set(&|s| s.attempt_ts = now);
     let Some(token) = read_claude_oauth_token(&home, now) else {
-        set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+        if claude_poll_issue() != PollIssue::SignIn {
+            // Log once, not on every retry.
+            log_warning("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)");
+        }
+        set(&|s| {
+            s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS;
+            s.issue = PollIssue::SignIn;
+        });
         return false;
     };
     let headers = format!(
@@ -1928,14 +1978,23 @@ pub fn poll_claude_usage(force: bool) -> bool {
                 s.reading = Some(r.clone());
                 s.ok_ts = now;
                 s.backoff_until = 0;
+                s.issue = PollIssue::None;
             });
             true
         }
         _ => {
-            set(&|s| s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS);
+            set(&|s| {
+                s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS;
+                s.issue = PollIssue::Failed;
+            });
             false
         }
     }
+}
+
+/// Why the last Claude usage poll gave no reading (`PollIssue::None` when it is fine).
+pub fn claude_poll_issue() -> PollIssue {
+    CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.issue).unwrap_or_default()
 }
 
 /// The last polled Claude reading, if the poll is on and has succeeded.
@@ -1949,6 +2008,7 @@ pub fn clear_claude_usage_poll() {
     if let Some(s) = g.as_mut() {
         s.reading = None;
         s.ok_ts = 0;
+        s.issue = PollIssue::None;
     }
 }
 
@@ -2308,7 +2368,7 @@ pub fn collect_all_at(
 #[cfg(test)]
 mod quota_projection_tests {
     use super::{
-        calibrate_cap, parse_claude_usage_response, parse_openai_usage_response, project_quota_reading,
+        calibrate_cap, claude_poll_notice, is_5h_idle, AgentSummary, HashMap, PollIssue, parse_claude_usage_response, parse_openai_usage_response, project_quota_reading,
         read_claude_oauth_token, read_codex_oauth_token, should_auto_sync_cli, should_poll_usage,
     };
 
@@ -2423,6 +2483,48 @@ mod quota_projection_tests {
         let old = project_quota_reading(&[], 5 * H, now, now - 5400, Some(2.0), Some(now + H), 0.0, false, false).unwrap();
         assert_eq!(old.0, 2.0);
         assert!(!old.2, "a 90-minute-old reading keeps its value but is not live");
+    }
+
+    #[test]
+    fn claude_idle_window_label_and_poll_notice() {
+        // Same cases as Python TestClaudeIdleWindow.
+        let mut s = AgentSummary {
+            agent: "claude".into(),
+            display_name: String::new(),
+            tier: String::new(),
+            logo_kind: String::new(),
+            accent_rgb: [0; 3],
+            total_tokens: 0,
+            window_5h_tokens: 0,
+            window_7d_tokens: 0,
+            avail_5h_pct: Some(100.0),
+            avail_7d_pct: None,
+            limit_5h_is_live: false,
+            limit_7d_is_live: false,
+            resets_5h_at: None,
+            resets_7d_at: None,
+            as_of_5h: 0,
+            as_of_7d: 0,
+            last_activity: None,
+            model_usage: Vec::new(),
+            daily_tokens: HashMap::new(),
+        };
+        assert!(is_5h_idle(&s));
+        s.resets_5h_at = Some(1_800_000_000);
+        assert!(!is_5h_idle(&s)); // window running: countdown
+        s.resets_5h_at = None;
+        s.avail_5h_pct = Some(80.0);
+        assert!(!is_5h_idle(&s)); // used elsewhere, reset time unknown
+        s.avail_5h_pct = None;
+        assert!(!is_5h_idle(&s)); // no reading at all
+        s.avail_5h_pct = Some(100.0);
+        s.agent = "codex".into();
+        assert!(!is_5h_idle(&s));
+
+        assert!(claude_poll_notice(PollIssue::None, false).is_none());
+        assert!(claude_poll_notice(PollIssue::SignIn, true).is_none());
+        assert_eq!(claude_poll_notice(PollIssue::SignIn, false).unwrap().0, "⚠ Sign-in needed");
+        assert_eq!(claude_poll_notice(PollIssue::Failed, false).unwrap().0, "⚠ Usage check failed");
     }
 
     #[test]
