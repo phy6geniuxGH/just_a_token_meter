@@ -481,6 +481,30 @@ def read_claude_oauth_token(home: pathlib.Path, now_ts: float) -> str | None:
     return token
 
 
+def claude_signin_issue(home: pathlib.Path) -> str:
+    """Why `read_claude_oauth_token` found no usable token: "expired" or "signin".
+
+    "expired": a sign-in is saved, only its short-lived access token ran out, and Claude Code renews
+    it on its next use. "signin": no renewable sign-in was found. Mirrors Rust.
+    """
+    try:
+        data = json.loads((home / ".claude" / ".credentials.json").read_text(encoding="utf-8", errors="ignore"))
+    except Exception:  # noqa: BLE001 - missing or unreadable
+        return "signin"
+    oa = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if isinstance(oa, dict) and oa.get("accessToken") and oa.get("refreshToken"):
+        return "expired"
+    return "signin"
+
+
+def claude_credentials_mtime(home: pathlib.Path) -> float:
+    """Modified time of Claude Code's credentials file (0 = missing)."""
+    try:
+        return (home / ".claude" / ".credentials.json").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 # Opt-in OpenAI (Codex) usage poll (online). Same reason and rules as the Claude poll: ChatGPT and
 # Codex cloud use leave no local logs, and rollout rate_limits only refresh while the Codex CLI runs.
 # Asks the endpoint the Codex CLI uses, with its sign-in token from ~/.codex/auth.json (read-only:
@@ -797,8 +821,9 @@ class UsageCollector:
         self._claude_poll_attempt_ts = 0.0
         self._claude_poll_ok_ts = 0.0
         self._claude_poll_backoff_until = 0.0
-        # Why the last poll gave no reading: "" (fine), "signin" or "failed".
+        # Why the last poll gave no reading: "" (fine), "signin", "expired" or "failed".
         self.claude_poll_issue = ""
+        self._claude_poll_cred_mtime = 0.0  # credentials file time at the last online attempt
         self._http_get = _http_get_json  # injectable for tests
         self._openai_poll_attempt_ts = 0.0
         self._openai_poll_ok_ts = 0.0
@@ -937,18 +962,30 @@ class UsageCollector:
         cached = self._read_claude_cached_utilization()
         cache_ts = cached.get("fetched_ts", 0.0) if cached and cached.get("fetched_exact") else 0.0
         newest = max(float(cache_ts or 0.0), self._claude_poll_ok_ts)
+        cred_mtime = claude_credentials_mtime(self.home)
+        if self.claude_poll_issue == "failed" and cred_mtime != self._claude_poll_cred_mtime:
+            # New sign-in or renewed token since the failure: try again without waiting.
+            self._claude_poll_attempt_ts = 0.0
+            self._claude_poll_backoff_until = 0.0
         if not should_poll_usage(
             now, self._claude_poll_attempt_ts, newest, self._claude_poll_backoff_until, force=force
         ):
             return False
-        self._claude_poll_attempt_ts = now
         token = read_claude_oauth_token(self.home, now)
         if token is None:
-            self._claude_poll_backoff_until = now + CLAUDE_POLL_BACKOFF_SECS
-            if self.claude_poll_issue != "signin":  # log once, not on every retry
-                log.warning("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)")
-            self.claude_poll_issue = "signin"
+            # Only a local file was read, so no backoff: a new sign-in is noticed on the next refresh.
+            issue = claude_signin_issue(self.home)
+            if self.claude_poll_issue != issue:  # log once, not on every refresh
+                log.warning(
+                    "Claude usage poll skipped: %s",
+                    "access token expired (Claude Code renews it on its next use)"
+                    if issue == "expired"
+                    else "no Claude Code sign-in found",
+                )
+            self.claude_poll_issue = issue
             return False
+        self._claude_poll_attempt_ts = now
+        self._claude_poll_cred_mtime = cred_mtime
         headers = {
             "Authorization": f"Bearer {token}",
             "anthropic-beta": CLAUDE_USAGE_BETA,

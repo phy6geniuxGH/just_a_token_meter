@@ -295,8 +295,14 @@ def claude_poll_notice(issue: str, has_live_reading: bool) -> tuple[str, str] | 
     if issue == "signin":
         return (
             "⚠ Sign-in needed",
-            "Claude usage check is on, but the Claude Code sign-in is missing or expired. "
-            "Send a message in the Claude Code CLI to renew it. Until then the bars are estimates.",
+            "Claude usage check is on, but no Claude Code sign-in was found. "
+            "Run claude in a terminal and sign in. Until then the bars are estimates.",
+        )
+    if issue == "expired":
+        return (
+            "⚠ Usage check paused",
+            "Claude Code's short-lived access token has expired. "
+            "Claude Code renews it when you next use it. Until then the bars are estimates.",
         )
     if issue == "failed":
         return (
