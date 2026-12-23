@@ -1874,12 +1874,25 @@ pub fn read_claude_oauth_token(home: &Path, now_ts: i64) -> Option<String> {
     Some(token.to_string())
 }
 
+/// Why `read_claude_oauth_token` found no usable token. Mirrors Python `claude_signin_issue`.
+pub fn claude_signin_issue(home: &Path) -> PollIssue {
+    let has = |oa: &Value, k: &str| oa.get(k).and_then(Value::as_str).map_or(false, |t| !t.is_empty());
+    fs::read_to_string(home.join(".claude").join(".credentials.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("claudeAiOauth").map(|oa| has(oa, "accessToken") && has(oa, "refreshToken")))
+        .map_or(PollIssue::SignIn, |renewable| if renewable { PollIssue::Expired } else { PollIssue::SignIn })
+}
+
 /// Why the last Claude usage poll gave no reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PollIssue {
     #[default]
     None,
+    /// No renewable sign-in was found.
     SignIn,
+    /// A sign-in is saved; only its short-lived access token ran out.
+    Expired,
     Failed,
 }
 
@@ -1893,8 +1906,13 @@ pub fn claude_poll_notice(issue: PollIssue, has_live_reading: bool) -> Option<(&
         PollIssue::None => None,
         PollIssue::SignIn => Some((
             "⚠ Sign-in needed",
-            "Claude usage check is on, but the Claude Code sign-in is missing or expired. \
-             Send a message in the Claude Code CLI to renew it. Until then the bars are estimates.",
+            "Claude usage check is on, but no Claude Code sign-in was found. \
+             Run claude in a terminal and sign in. Until then the bars are estimates.",
+        )),
+        PollIssue::Expired => Some((
+            "⚠ Usage check paused",
+            "Claude Code's short-lived access token has expired. \
+             Claude Code renews it when you next use it. Until then the bars are estimates.",
         )),
         PollIssue::Failed => Some((
             "⚠ Usage check failed",
@@ -1907,10 +1925,22 @@ pub fn claude_poll_notice(issue: PollIssue, has_live_reading: bool) -> Option<(&
 #[derive(Default)]
 struct ClaudePollState {
     issue: PollIssue,
+    /// Credentials file time at the last online attempt.
+    cred_mtime: Option<std::time::SystemTime>,
     attempt_ts: i64,
     ok_ts: i64,
     backoff_until: i64,
     reading: Option<(Option<LiveQuotaReading>, Option<LiveQuotaReading>)>,
+}
+
+impl ClaudePollState {
+    /// After a failed poll, a changed credentials file (new sign-in or renewed token) skips the wait.
+    fn retry_now_if_signin_changed(&mut self, cred_mtime: Option<std::time::SystemTime>) {
+        if self.issue == PollIssue::Failed && cred_mtime != self.cred_mtime {
+            self.attempt_ts = 0;
+            self.backoff_until = 0;
+        }
+    }
 }
 
 static CLAUDE_POLL: Mutex<Option<ClaudePollState>> = Mutex::new(None);
@@ -1944,9 +1974,12 @@ pub fn poll_claude_usage(force: bool) -> bool {
     let Some(home) = dirs::home_dir() else { return false };
     let now = chrono::Utc::now().timestamp();
     let cache_ts = read_claude_cached_utilization(&home).filter(|c| c.fetched_exact).map(|c| c.fetched_ts).unwrap_or(0);
+    let cred_mtime = fs::metadata(home.join(".claude").join(".credentials.json")).and_then(|m| m.modified()).ok();
     let (attempt, ok, backoff) = {
-        let g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
-        g.as_ref().map(|s| (s.attempt_ts, s.ok_ts, s.backoff_until)).unwrap_or((0, 0, 0))
+        let mut g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.get_or_insert_with(ClaudePollState::default);
+        s.retry_now_if_signin_changed(cred_mtime);
+        (s.attempt_ts, s.ok_ts, s.backoff_until)
     };
     if !should_poll_usage(now, attempt, cache_ts.max(ok), backoff, force) {
         return false;
@@ -1955,18 +1988,24 @@ pub fn poll_claude_usage(force: bool) -> bool {
         let mut g = CLAUDE_POLL.lock().unwrap_or_else(|e| e.into_inner());
         f(g.get_or_insert_with(ClaudePollState::default));
     };
-    set(&|s| s.attempt_ts = now);
     let Some(token) = read_claude_oauth_token(&home, now) else {
-        if claude_poll_issue() != PollIssue::SignIn {
-            // Log once, not on every retry.
-            log_warning("Claude usage poll skipped: no valid Claude Code sign-in (run Claude Code to renew it)");
+        // Only a local file was read, so no backoff: a new sign-in is noticed on the next refresh.
+        let issue = claude_signin_issue(&home);
+        if claude_poll_issue() != issue {
+            // Log once, not on every refresh.
+            log_warning(if issue == PollIssue::Expired {
+                "Claude usage poll skipped: access token expired (Claude Code renews it on its next use)"
+            } else {
+                "Claude usage poll skipped: no Claude Code sign-in found"
+            });
         }
-        set(&|s| {
-            s.backoff_until = now + CLAUDE_POLL_BACKOFF_SECS;
-            s.issue = PollIssue::SignIn;
-        });
+        set(&|s| s.issue = issue);
         return false;
     };
+    set(&|s| {
+        s.attempt_ts = now;
+        s.cred_mtime = cred_mtime;
+    });
     let headers = format!(
         "Authorization: Bearer {}\nanthropic-beta: {}\nAccept: application/json\nUser-Agent: just-a-token-meter\n",
         token, CLAUDE_USAGE_BETA
@@ -2368,7 +2407,7 @@ pub fn collect_all_at(
 #[cfg(test)]
 mod quota_projection_tests {
     use super::{
-        calibrate_cap, claude_poll_notice, is_5h_idle, AgentSummary, HashMap, PollIssue, parse_claude_usage_response, parse_openai_usage_response, project_quota_reading,
+        calibrate_cap, claude_poll_notice, claude_signin_issue, is_5h_idle, AgentSummary, ClaudePollState, HashMap, PollIssue, parse_claude_usage_response, parse_openai_usage_response, project_quota_reading,
         read_claude_oauth_token, read_codex_oauth_token, should_auto_sync_cli, should_poll_usage,
     };
 
@@ -2525,6 +2564,28 @@ mod quota_projection_tests {
         assert!(claude_poll_notice(PollIssue::SignIn, true).is_none());
         assert_eq!(claude_poll_notice(PollIssue::SignIn, false).unwrap().0, "⚠ Sign-in needed");
         assert_eq!(claude_poll_notice(PollIssue::Failed, false).unwrap().0, "⚠ Usage check failed");
+        assert_eq!(claude_poll_notice(PollIssue::Expired, false).unwrap().0, "⚠ Usage check paused");
+    }
+
+    #[test]
+    fn claude_signin_issue_and_retry_after_new_signin() {
+        // Same cases as Python TestClaudeIdleWindow.test_signin_*.
+        let dir = std::env::temp_dir().join(format!("jatm-signin-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        let cred = dir.join(".claude").join(".credentials.json");
+        assert_eq!(claude_signin_issue(&dir), PollIssue::SignIn); // no file
+        std::fs::write(&cred, r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":1}}"#).unwrap();
+        assert_eq!(claude_signin_issue(&dir), PollIssue::Expired);
+        std::fs::write(&cred, r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":1}}"#).unwrap();
+        assert_eq!(claude_signin_issue(&dir), PollIssue::SignIn); // cannot be renewed
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let mut s = ClaudePollState { issue: PollIssue::Failed, attempt_ts: 100, backoff_until: 1000, cred_mtime: Some(t), ..Default::default() };
+        s.retry_now_if_signin_changed(Some(t));
+        assert_eq!((s.attempt_ts, s.backoff_until), (100, 1000)); // same sign-in: keep waiting
+        s.retry_now_if_signin_changed(Some(t + std::time::Duration::from_secs(1)));
+        assert_eq!((s.attempt_ts, s.backoff_until), (0, 0));
     }
 
     #[test]
