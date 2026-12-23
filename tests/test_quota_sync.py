@@ -7,6 +7,7 @@ Run with:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -806,6 +807,57 @@ class TestClaudeIdleWindow(unittest.TestCase):
             c._http_get = mock.Mock(return_value={"five_hour": {"utilization": 1.0, "resets_at": None}})
             self.assertTrue(c.poll_claude_usage())
             self.assertEqual(c.claude_poll_issue, "")
+
+    def _write_cred(self, home: pathlib.Path, expires_at: float, **extra: str) -> None:
+        (home / ".claude").mkdir(exist_ok=True)
+        cred = {"claudeAiOauth": {"accessToken": "tok", "expiresAt": int(expires_at * 1000), **extra}}
+        (home / ".claude" / ".credentials.json").write_text(json.dumps(cred), encoding="utf-8")
+
+    def test_signin_is_noticed_on_the_next_refresh(self) -> None:
+        # Bug: after signing in again, the notice stayed for up to 15 minutes.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            clock = [self.NOW]
+            c = collectors.UsageCollector(home=home, now_fn=lambda: clock[0])
+            c._http_get = mock.Mock(return_value={"five_hour": {"utilization": 1.0, "resets_at": None}})
+            c.poll_claude_usage()
+            self.assertEqual(c.claude_poll_issue, "signin")
+            self._write_cred(home, self.NOW - 10, refreshToken="r")
+            clock[0] += 2
+            c.poll_claude_usage()
+            self.assertEqual(c.claude_poll_issue, "expired")  # signed in, token needs renewing
+            c._http_get.assert_not_called()
+            self._write_cred(home, self.NOW + 28800, refreshToken="r")
+            clock[0] += 2
+            self.assertTrue(c.poll_claude_usage())
+            self.assertEqual(c.claude_poll_issue, "")
+
+    def test_signin_change_skips_the_wait_after_a_failed_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            self._write_cred(home, self.NOW + 28800, refreshToken="r")
+            cred = home / ".claude" / ".credentials.json"
+            os.utime(cred, (1000, 1000))
+            clock = [self.NOW]
+            c = collectors.UsageCollector(home=home, now_fn=lambda: clock[0])
+            c._http_get = mock.Mock(side_effect=OSError("401"))
+            c.poll_claude_usage()
+            clock[0] += 2
+            c.poll_claude_usage()
+            self.assertEqual(c._http_get.call_count, 1)  # same sign-in: keep waiting
+            os.utime(cred, (2000, 2000))
+            c.poll_claude_usage()
+            self.assertEqual(c._http_get.call_count, 2)
+            clock[0] += 2
+            c.poll_claude_usage()
+            self.assertEqual(c._http_get.call_count, 2)  # still failing: wait again
+
+    def test_signin_without_refresh_token_cannot_be_renewed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            self._write_cred(home, self.NOW - 10)
+            self.assertEqual(collectors.claude_signin_issue(home), "signin")
+        self.assertEqual((status_logic.claude_poll_notice("expired", False) or ("",))[0], "\u26a0 Usage check paused")
 
 
 class TestOpenAIUsagePoll(unittest.TestCase):
